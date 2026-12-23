@@ -1,6 +1,8 @@
 # PLAN: discard and Git lookup fixes (uncommitted)
 
-> Branch: `fix/discard-filtered-files` (from `main`) · Date: 2026-12-23 · Status: Planned. Nothing is implemented or tested yet.
+> Branch: `fix/discard-filtered-files` (from `main`) · Date: 2026-12-23 · Status: Implemented. All local checks and the full `test:e2e` pass (Linux).
+>
+> Also checked in throwaway vaults with real git-lfs 3.7.1 (Obsidian 1.8.3 and 1.15.1): 7 of 7 cases pass, and the old code fails 5 of them. Not run on Windows or macOS.
 >
 > The finished QA audit plan is preserved in git history.
 
@@ -64,21 +66,23 @@ Keep `permissions: actions: write`; it already covers reading runs. Keep the tim
 
 **Not changed:** the `check` job in `e2e.yml` crashes with `KeyError: 'abandoned'` on such a run, inside the third-party `alls-green` action. The run is red either way, which is correct.
 
-**Verify:** after merging, start the check by hand (add `workflow_dispatch:` to its triggers) and read its log. The workflow only runs from `main`, so it cannot be fully checked on this branch. Apply the same file to all seven repos so they stay identical.
+**Verify:** after merging, start the check by hand (it now has a `workflow_dispatch` trigger) and read its log. The workflow only runs from `main`, so it cannot be fully checked on this branch. Apply the same file to all seven repos so they stay identical.
 
 ## Fix design
 
 ### A. Look up the object without reading messages (fixes 3)
 
-- Run `rev-parse --verify --quiet HEAD:<path>`. Exit code 1 means the path is not in `HEAD`: return `null`. Any other failure is a real error. This is the pattern `head()` already uses, and `rev-parse` is on the allowed command list.
-- Checked with Git 2.56.1: a missing path exits 1, an existing one prints its object ID.
+- Run `ls-tree --full-tree -z <head> -- <path>`, as `src/git.ts` does. Empty output means the path is not in `HEAD`: return `null`. Any failure is a real error. `ls-tree` is on the allowed command list.
+- Corrected: the first plan used `rev-parse --verify --quiet HEAD:<path>`. Checked with Git 2.56.1, it reads a file named `v..HEAD` next to a file `v` as a revision range and reports it as missing. It also gives no file mode, which step B needs.
 - Do not set `LC_ALL=C`. It would also reach filter programs started by Git and could change how they read non-ASCII paths.
 
 ### B. Read the content as Git would check it out (fixes 1)
 
-- Read with `cat-file --filters --path=<path> <oid>`, using the object ID from step A.
-- Add `GIT_LFS_SKIP_SMUDGE=1` to that call's environment. The repo forbids network requests, and an LFS smudge may otherwise download a missing object. As far as I know, git-lfs still returns objects that are already local. **Confirm this first with a real git-lfs install; the design depends on it.**
-- If the result is still an LFS pointer (under 1024 bytes, starting with `version https://git-lfs.github.com/spec/`), throw a clear error, for example: "This file's committed content isn't available locally. Use Git in a terminal for this file." This covers a missing local object and a missing git-lfs. Never write a pointer.
+- Read with `cat-file --filters --path=<path> <oid>`, using the object ID from step A. Do this for regular files only. Given an object ID, Git does not know the mode: it would filter a symlink target and print a folder as raw bytes. Other entries keep using `cat-file blob`.
+- Pass `-c lfs.url=file:///dev/null` for that call. The repo forbids network requests, and an LFS smudge otherwise downloads a missing object. Checked with git-lfs 3.7.1 and a local request logger: a locally stored object is restored; a missing one fails with exit code 128 and no request.
+- Also pass `-c lfs.file:///dev/null.standalonetransferagent=lfs-standalone-file`. Without it, a transfer program set in `lfs.standalonetransferagent` is still started, and it could use the network.
+- Do not use `GIT_LFS_SKIP_SMUDGE=1` or `lfs.fetchexclude=*`. Both were tried, and both return the pointer even when the object is stored locally.
+- When that call fails, or the result is still an LFS pointer (under 1024 bytes, starting with `version https://git-lfs.github.com/spec/`; this is what Git returns when git-lfs is not installed), show a clear error, for example: "This file's committed content isn't available locally. Use Git in a terminal for this file." Never write a pointer.
 - Keep the 32 MiB output limit. Larger files already fail safely, but the message says "too large to list changes"; give this call its own wording.
 
 ### C. Choose the write path from the bytes (fixes 1 and 2)
@@ -100,7 +104,7 @@ function isPlainText(buffer: Buffer): boolean {
 | Deleted, plain text | `Vault.create`, as today |
 | Deleted, anything else | `Vault.createBinary` |
 
-`capture()` must make the same choice, so the freshness check compares size and modification time for byte writes and text for text writes. Record the choice in `Snapshot`; do not derive it twice.
+`capture()` must make the same choice, so the freshness check compares size and modification time for byte writes and text for text writes. `Snapshot` records the choice for a modified file: `stat` is set for byte writes and `text` for text writes. A deleted file has nothing to capture, so its choice is made once, when it is written. Files that Git reports as binary always use byte writes, as before.
 
 ### D. Plain diff view (`src/changes/plain-diff-view.ts`)
 
@@ -113,12 +117,12 @@ It shares `headBlob`, so it will receive real content. When either side contains
 
 ## Order of work
 
-1. `[ ]` Confirm the `GIT_LFS_SKIP_SMUDGE` behavior with a real git-lfs install, in a scratch repository.
-2. `[ ]` A: locale-independent lookup, with tests.
-3. `[ ]` B and C together: filtered read and byte-safe writes, with tests. Do not ship B alone: real binary content would then go through the string path.
-4. `[ ]` D: plain diff view, with tests.
-5. `[ ]` README: say in Privacy and security that Git may run the repository's configured filters, and add the Markdown limitation.
-6. `[ ]` CI workflow.
+1. `[x]` Find a git-lfs setting that never downloads, in a scratch repository.
+2. `[x]` A: locale-independent lookup, with tests.
+3. `[x]` B and C together: filtered read and byte-safe writes, with tests. Do not ship B alone: real binary content would then go through the string path.
+4. `[x]` D: plain diff view, with tests.
+5. `[x]` README: say in Privacy and security that Git may run the repository's configured filters, and add the Markdown limitation.
+6. `[x]` CI workflow. Its decisions were tested against simulated runs; check its log after merging.
 
 One commit per step.
 
@@ -139,4 +143,5 @@ The filter command in tests must also run on Windows; use `node` rather than `sh
 ## Risks
 
 - `--filters` runs the filter programs configured for the repository. `git status` and `git diff` already run their clean side, so this adds no new kind of trust, but the README should say it.
+- An optional filter (`required` not set) that fails returns the stored content, exactly as `git checkout` does. Only Git LFS pointers can be recognized and refused.
 - A slow filter can reach the 8-second timeout. That fails safely with an error.

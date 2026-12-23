@@ -100,6 +100,25 @@ describe('plain diff view', () => {
     expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('Current 5 B');
   });
 
+  it('reports binary content that Git lists as text', async () => {
+    const file = changed('photo.png', 'M');
+    const setup = makeView(file, { head: Buffer.concat([Buffer.from([1, 0]), Buffer.alloc(2 * 1024 * 1024, 1)]), size: 2 * 1024 * 1024 });
+    setup.settings.maxFileMiB = 1;
+    view = setup.view;
+    await view.onOpen();
+    await view.setPath('photo.png');
+    expect(view.contentEl.querySelector('.unc-plain-notice')?.textContent).toBe('Binary file changed');
+    expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('HEAD 2.0 MiB → current 2.0 MiB');
+    view.unload();
+
+    const staged = changed('new.png', 'A');
+    view = makeView(staged, { head: null, content: 'a\0b' }).view;
+    await view.onOpen();
+    await view.setPath('new.png');
+    expect(view.contentEl.querySelector('.unc-plain-notice')?.textContent).toBe('Binary file added');
+    expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('Current 3 B');
+  });
+
   it('shows a size notice instead of computing an oversized diff', async () => {
     const file = changed('big.txt', 'M');
     const setup = makeView(file, { head: null, content: 'small', size: 2 * 1024 * 1024 });

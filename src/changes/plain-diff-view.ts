@@ -140,6 +140,10 @@ export class PlainDiffView extends ItemView {
   private async renderBinary(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
     const head = await this.host.controller.headBlob(file.path);
     if (revision !== this.revision) return;
+    this.renderBinarySizes(file, body, head);
+  }
+
+  private renderBinarySizes(file: ChangedFile, body: HTMLElement, head: Buffer | null): void {
     const target = this.host.app.vault.getFileByPath(file.path);
     const headSize = head?.length ?? 0;
     const currentSize = target?.stat.size ?? 0;
@@ -156,6 +160,11 @@ export class PlainDiffView extends ItemView {
     const limits = this.host.settings();
     const head = await this.host.controller.headBlob(file.path);
     if (revision !== this.revision) return;
+    // Git reports filtered files, such as images in Git LFS, as text.
+    if (head?.includes(0)) {
+      this.renderBinarySizes(file, body, head);
+      return;
+    }
     const target = this.host.app.vault.getFileByPath(file.path);
     const headSize = head?.length ?? 0;
     const currentSize = target?.stat.size ?? 0;
@@ -175,6 +184,10 @@ export class PlainDiffView extends ItemView {
         return;
       }
       if (revision !== this.revision) return;
+      if (after.includes('\0')) {
+        this.renderBinarySizes(file, body, head);
+        return;
+      }
     }
 
     let diff;

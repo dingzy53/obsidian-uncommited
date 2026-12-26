@@ -72,6 +72,7 @@ export function parsePorcelainV2(output: string): RawEntry[] {
 export function statusFor(entry: RawEntry): ChangeStatus {
   if (entry.kind === 'unmerged') return '!';
   if (entry.kind === 'untracked') return 'U';
+  if (entry.xy[1] === 'D') return 'D';
   if (entry.kind === 'rename') {
     if (entry.xy.includes('R')) return 'R';
     if (entry.xy.includes('C')) return 'A';
@@ -82,10 +83,12 @@ export function statusFor(entry: RawEntry): ChangeStatus {
   return 'M';
 }
 
-/** Parse `git diff <base> --numstat -z --no-renames` output. */
+/** Parse `git diff <base> --numstat -z --find-renames` output. */
 export function parseNumstat(output: string): Map<string, NumstatEntry> {
   const result = new Map<string, NumstatEntry>();
-  for (const token of output.split('\0')) {
+  const records = output.split('\0');
+  for (let index = 0; index < records.length; index++) {
+    const token = records[index];
     if (!token) continue;
     const first = token.indexOf('\t');
     if (first < 0) continue;
@@ -93,7 +96,13 @@ export function parseNumstat(output: string): Map<string, NumstatEntry> {
     if (second < 0) continue;
     const added = token.slice(0, first);
     const deleted = token.slice(first + 1, second);
-    const path = token.slice(second + 1);
+    // With -z a rename has an empty path followed by two NUL-terminated
+    // names. The counts are for the actual edit, keyed by the new name.
+    let path = token.slice(second + 1);
+    if (!path) {
+      index += 2;
+      path = records[index] ?? '';
+    }
     if (!path) continue;
     const binary = added === '-' || deleted === '-';
     result.set(cleanPath(path), {
@@ -121,18 +130,21 @@ export function toChangedFiles(
   const files: ChangedFile[] = [];
   const seen = new Set<string>();
   for (const entry of entries) {
+    // A staged add/copy deleted again is absent from both HEAD and disk.
+    // A rename deleted again is a deletion at the original HEAD path.
+    if (entry.xy === 'AD' || entry.xy === 'CD') continue;
+    const path = entry.xy === 'RD' && entry.oldPath ? entry.oldPath : entry.path;
     const status = statusFor(entry);
     if (status === 'U' && !showUntracked) continue;
-    if (isExcluded(entry.path)) continue;
-    if (seen.has(entry.path)) continue;
-    seen.add(entry.path);
-    const stats = status === 'U' ? untrackedCounts.get(entry.path) : numstat.get(entry.path);
+    if (isExcluded(path) || seen.has(path)) continue;
+    seen.add(path);
+    const stats = status === 'U' ? untrackedCounts.get(path) : numstat.get(path);
     const file: ChangedFile = {
-      path: entry.path,
+      path,
       status,
       binary: stats?.binary ?? false,
       added: stats?.added ?? 0,
-      deleted: status === 'U' ? 0 : numstat.get(entry.path)?.deleted ?? 0,
+      deleted: status === 'U' ? 0 : numstat.get(path)?.deleted ?? 0,
       staged: entry.kind !== 'untracked' && entry.xy[0] !== '.' && entry.xy[0] !== ' ',
     };
     if (entry.unsupported) file.unsupported = true;

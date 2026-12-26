@@ -392,3 +392,12 @@ describe('cancelled discards', () => {
     expect(vault.files.get('note.md')!.data.toString()).toBe('work');
   });
 });
+
+it('keeps discard disabled for a deletion with no committed version', async () => {
+  const app = makeApp(new FakeVault());
+  modal = new DiscardModal(app, changed('missing.md', 'D'), deps(app, null));
+  modal.open();
+  await flush();
+  expect(modal.contentEl.querySelector('.unc-error-message')?.textContent).toContain('no committed version');
+  expect(modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!.disabled).toBe(true);
+});

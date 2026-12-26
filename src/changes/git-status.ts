@@ -170,7 +170,7 @@ export class GitStatusReader {
     await this.verifyRoot();
     const head = await this.head();
     const status = parsePorcelainV2(await this.runText(['status', '--porcelain=v2', '-z', '--untracked-files=all']));
-    const numstat = parseNumstat(await this.runText(['diff', head ?? EMPTY_TREE, '--numstat', '-z', '--no-renames']));
+    const numstat = parseNumstat(await this.runText(['diff', head ?? EMPTY_TREE, '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv']));
     const untracked = new Map<string, UntrackedCount>();
     if (settings.showUntracked) {
       for (const entry of status) {

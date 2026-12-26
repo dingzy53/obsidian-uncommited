@@ -70,6 +70,8 @@ async function ensureParentFolders(app: App, path: string, signal?: AbortSignal)
 }
 
 async function capture(app: App, file: ChangedFile, head: Buffer | null): Promise<Snapshot> {
+  if ((file.status === 'D' || file.status === 'M') && head === null) throw new Error(NO_HEAD);
+  if ((file.status === 'A' || file.status === 'U') && head !== null) throw new Error(STALE);
   if (file.status === 'D') {
     if (app.vault.getFileByPath(file.path)) throw new Error(STALE);
     return { head };
@@ -100,6 +102,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
   const head = await deps.headBlob(file.path, signal);
   signal?.throwIfAborted();
   if (!sameHead(snapshot.head, head)) throw new Error(STALE);
+  if ((file.status === 'A' || file.status === 'U') && head !== null) throw new Error(STALE);
 
   if (file.status === 'M') {
     const target = app.vault.getFileByPath(file.path);

@@ -105,10 +105,27 @@ describe('change set reads', () => {
           ['dir/sub/untracked.md', 'U', 3, 0, false, undefined],
           ['image.bin', 'M', 0, 0, true, undefined],
           ['modified.md', 'M', 1, 1, false, undefined],
-          ['renamed.md', 'R', 1, 0, false, 'rename-me.md'],
+          ['renamed.md', 'R', 0, 0, false, 'rename-me.md'],
         ]);
-      expect(set.added).toBe(7);
+      expect(set.added).toBe(6);
       expect(set.deleted).toBe(3);
+    } finally { status.dispose(); }
+  });
+
+  it('omits staged additions deleted again and shows the original deleted rename path', async () => {
+    await note('before.md', 'one\ntwo\n');
+    await commit();
+    await git('mv', 'before.md', 'after.md');
+    await note('added.md', 'new');
+    await git('add', 'added.md');
+    await rm(join(root, 'added.md'));
+    await rm(join(root, 'after.md'));
+    const status = reader();
+    try {
+      const set = await status.readChangeSet(settings, everything);
+      expect(set.files).toHaveLength(1);
+      expect(set.files[0]).toMatchObject({ path: 'before.md', status: 'D', staged: true, deleted: 2 });
+      expect(await git('ls-files')).toContain('added.md');
     } finally { status.dispose(); }
   });
 

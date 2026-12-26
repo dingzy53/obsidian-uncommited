@@ -3,12 +3,13 @@ import type { DocumentDiff } from './diff';
 import type { DocumentLimits } from './options';
 import { PluginError } from './errors';
 
-export type DiffComputation = (before: string, after: string, context: number, limits: DocumentLimits, signal: AbortSignal) => DocumentDiff | Promise<DocumentDiff>;
+export type DiffComputation = (before: string, after: string, context: number, limits: DocumentLimits, signal: AbortSignal, refine?: boolean) => DocumentDiff | Promise<DocumentDiff>;
 export interface DiffWorkerRequest {
   id: number;
   before: string;
   after: string;
   context: number;
+  refine: boolean;
   limits: DocumentLimits;
 }
 export type DiffWorkerResponse = { id: number; diff: DocumentDiff } | { id: number; error: string };
@@ -52,11 +53,11 @@ export class BackgroundDiff {
   constructor(private readonly source: string, private readonly createWorker: (source: string) => DiffWorkerHandle = browserWorker,
     private readonly timeoutMs = 10_000) {}
 
-  readonly compute: DiffComputation = (before, after, context, limits, signal) => new Promise<DocumentDiff>((resolve, reject) => {
+  readonly compute: DiffComputation = (before, after, context, limits, signal, refine = true) => new Promise<DocumentDiff>((resolve, reject) => {
     if (this.disposed || signal.aborted) { reject(new DOMException('Cancelled', 'AbortError')); return; }
     const job: Job = {
       request: {
-        id: ++this.nextId, before, after, context,
+        id: ++this.nextId, before, after, context, refine,
         limits: { maxFileMiB: limits.maxFileMiB, maxLines: limits.maxLines },
       },
       signal, resolve, reject,

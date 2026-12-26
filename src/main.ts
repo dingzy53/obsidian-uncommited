@@ -129,6 +129,7 @@ export default class BetterMdDiff extends Plugin {
     }));
     // fork: single hook-in point for the changes list.
     this.changesController = installChanges(this, {
+      calculate: background.compute,
       openDiff: (path, focus) => this.openDiff(path, undefined, false, focus),
       vaultRoot: adapter.getBasePath(),
       settings: () => this.settings,

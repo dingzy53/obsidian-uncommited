@@ -1,5 +1,6 @@
 import { ItemView, type App, type ViewStateResult, type WorkspaceLeaf } from 'obsidian';
-import { computeDiff } from '../diff';
+import type { DiffComputation } from '../background-diff';
+import { assertTextSize, computeDiff } from '../diff';
 import type { DiffSettings } from '../options';
 import { isBinaryExtension } from './git-status';
 import type { ChangesController } from './controller';
@@ -11,6 +12,7 @@ export const PLAIN_DIFF_ICON = 'file-text';
 
 export interface PlainDiffViewHost {
   controller: ChangesController;
+  calculate?: DiffComputation;
   app: App;
   settings(): DiffSettings;
 }
@@ -36,6 +38,7 @@ function formatBytes(bytes: number): string {
 export class PlainDiffView extends ItemView {
   private path?: string;
   private revision = 0;
+  private pending?: AbortController;
   private displayedPath?: string;
   private signature?: string;
 
@@ -75,6 +78,7 @@ export class PlainDiffView extends ItemView {
     this.contentEl.addClass('unc-plain-diff');
     this.register(() => {
       this.revision++;
+      this.pending?.abort();
       this.signature = undefined;
     });
     this.register(this.host.controller.subscribe(() => { void this.render(); }));
@@ -107,6 +111,8 @@ export class PlainDiffView extends ItemView {
       : undefined;
     if (signature && signature === this.signature) return;
     const revision = ++this.revision;
+    this.pending?.abort();
+    this.pending = undefined;
     this.signature = signature;
     const previous = this.displayedPath === path ? this.contentEl.querySelector('.unc-plain-body') : null;
     const top = previous?.scrollTop ?? 0;
@@ -133,9 +139,10 @@ export class PlainDiffView extends ItemView {
       body.createDiv({ cls: 'pane-empty unc-state unc-empty', text: 'No longer changed' });
       return;
     }
+    const pending = this.pending = new AbortController();
     try {
       if (file.binary || isBinaryExtension(file.path)) await this.renderBinary(file, body, revision);
-      else await this.renderText(file, body, revision);
+      else await this.renderText(file, body, revision, pending.signal);
       if (revision !== this.revision) return;
       body.scrollTop = top;
       body.scrollLeft = left;
@@ -143,6 +150,8 @@ export class PlainDiffView extends ItemView {
       if (revision !== this.revision) return;
       this.signature = undefined;
       body.createDiv({ cls: 'pane-empty unc-state unc-error-message', text: error instanceof Error ? error.message : 'Unable to read this file.' });
+    } finally {
+      if (this.pending === pending) this.pending = undefined;
     }
   }
 
@@ -165,9 +174,9 @@ export class PlainDiffView extends ItemView {
     body.createDiv({ cls: 'unc-plain-sizes', text: sizes });
   }
 
-  private async renderText(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
+  private async renderText(file: ChangedFile, body: HTMLElement, revision: number, signal: AbortSignal): Promise<void> {
     const limits = this.host.settings();
-    const head = await this.host.controller.headBlob(file.oldPath ?? file.path);
+    const head = await this.host.controller.headBlob(file.oldPath ?? file.path, signal);
     if (revision !== this.revision) return;
     // Git reports filtered files, such as images in Git LFS, as text.
     if (head?.includes(0)) {
@@ -206,15 +215,19 @@ export class PlainDiffView extends ItemView {
       return;
     }
 
-    let diff;
     try {
-      diff = computeDiff(before, after, limits.contextLines, limits);
+      assertTextSize(before, limits);
+      assertTextSize(after, limits);
     } catch (error) {
       if (revision !== this.revision) return;
       this.renderTooLarge(body, headSize, currentSize, error instanceof Error ? error.message : undefined);
       return;
     }
 
+    const diff = this.host.calculate
+      ? await this.host.calculate(before, after, limits.contextLines, limits, signal, false)
+      : computeDiff(before, after, limits.contextLines, limits);
+    if (revision !== this.revision) return;
     const rows = body.createDiv({ cls: 'unc-diff-rows' });
     diff.hunks.forEach((hunk, index) => {
       if (index) rows.createDiv({ cls: 'unc-diff-separator', text: '⋯' });

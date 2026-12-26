@@ -9,7 +9,7 @@ self.onmessage = (event: MessageEvent<DiffWorkerRequest>) => {
   try {
     const diff = computeDiff(before, after, context, limits, 5_000);
     // One structured clone keeps row identities shared by hunks, changes and highlight maps.
-    diff.highlights = highlightHunks(diff.hunks);
+    if (event.data.refine) diff.highlights = highlightHunks(diff.hunks);
     response = { id, diff };
   } catch (error) {
     response = { id, error: error instanceof PluginError ? error.message : 'Unable to compute the diff.' };

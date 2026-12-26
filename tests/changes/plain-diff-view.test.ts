@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { App, WorkspaceLeaf } from 'obsidian';
 import type { ChangesController } from '../../src/changes/controller';
+import type { DiffComputation } from '../../src/background-diff';
 import { PlainDiffView } from '../../src/changes/plain-diff-view';
 import type { ChangeSet, ChangedFile, ChangesState } from '../../src/changes/types';
 import { DEFAULT_SETTINGS } from '../../src/options';
@@ -17,6 +18,7 @@ function readySet(files: ChangedFile[]): ChangeSet {
 }
 
 function makeView(file: ChangedFile, options: {
+  calculate?: DiffComputation;
   head?: Buffer | null;
   headSize?: number;
   content?: string | Buffer;
@@ -37,7 +39,7 @@ function makeView(file: ChangedFile, options: {
     vault: { getFileByPath: () => target, readBinary: async () => new Uint8Array(Buffer.from(options.content ?? '')).buffer },
   } as unknown as App;
   const settings = { ...DEFAULT_SETTINGS };
-  const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings });
+  const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings, calculate: options.calculate });
   document.body.append(view.contentEl);
   return { view, settings, headBlob, headSize, target };
 }
@@ -80,7 +82,7 @@ describe('plain diff view', () => {
     });
     view = setup.view;
     await view.setPath('a.txt');
-    expect(setup.headBlob).toHaveBeenCalledWith('folder/b.txt');
+    expect(setup.headBlob).toHaveBeenCalledWith('folder/b.txt', expect.any(AbortSignal));
     expect(view.contentEl.querySelector('.unc-plain-folder')?.textContent).toBe('folder/b.txt → a.txt');
     expect(view.contentEl.querySelectorAll('.unc-diff-deleted')).toHaveLength(1);
   });
@@ -110,6 +112,23 @@ describe('plain diff view', () => {
     await view.setPath('a.txt');
     expect(setup.headBlob).toHaveBeenCalledTimes(2);
     expect(view.contentEl.querySelector('.unc-plain-body')).toMatchObject({ scrollTop: 42, scrollLeft: 9 });
+  });
+
+  it('cancels stale background calculations and skips inline work for plain text', async () => {
+    let active: AbortSignal | undefined;
+    const calculate: DiffComputation = (_before, _after, _context, _limits, signal, refine) => {
+      expect(refine).toBe(false);
+      active = signal;
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Cancelled'))));
+    };
+    const setup = makeView(changed('a.txt', 'M'), { calculate, content: 'updated' });
+    view = setup.view;
+    const first = view.setPath('a.txt');
+    await vi.waitFor(() => expect(active).toBeDefined());
+    await view.setPath(undefined);
+    await first;
+    expect(active?.aborted).toBe(true);
+    expect(view.contentEl.textContent).toBe('No file selected');
   });
 
   it('retries failed reads and ignores late results after unloading', async () => {

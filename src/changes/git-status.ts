@@ -88,6 +88,7 @@ function samePath(left: string, right: string): boolean {
  */
 export class GitStatusReader {
   private controller = new AbortController();
+  private counts = new Map<string, { mtime: number; size: number; value: UntrackedCount }>();
 
   constructor(
     private readonly vaultRoot: string,
@@ -98,6 +99,7 @@ export class GitStatusReader {
 
   dispose(): void {
     this.controller.abort();
+    this.counts.clear();
   }
 
   private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number, signal?: AbortSignal): Promise<string | Buffer> {
@@ -183,37 +185,52 @@ export class GitStatusReader {
   async readChangeSet(settings: ChangesSettings, isExcluded: (path: string) => boolean): Promise<ChangeSet> {
     this.assertActive();
     await this.verifyRoot();
-    const head = await this.head();
-    const status = parsePorcelainV2(await this.runText(['status', '--porcelain=v2', '-z', '--untracked-files=all']));
+    const output = await this.runText(['status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind',
+      settings.showUntracked ? '--untracked-files=all' : '--untracked-files=no']);
+    const oid = /^# branch\.oid ([0-9a-f]+|\(initial\))\0/.exec(output)?.[1];
+    const head = oid === '(initial)' ? null : oid ?? await this.head();
+    const status = parsePorcelainV2(output);
     const numstat = parseNumstat(await this.runText(['diff', head ?? EMPTY_TREE, '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv']));
     const untracked = new Map<string, UntrackedCount>();
-    if (settings.showUntracked) {
-      for (const entry of status) {
-        if (entry.kind !== 'untracked' || isExcluded(entry.path)) continue;
+    const paths = status.filter((entry) => settings.showUntracked && entry.kind === 'untracked' && !isExcluded(entry.path));
+    let next = 0;
+    const countNext = async (): Promise<void> => {
+      while (next < paths.length) {
         this.assertActive();
-        untracked.set(entry.path, await this.countUntracked(entry.path));
+        const { path } = paths[next++]!;
+        untracked.set(path, await this.countUntracked(path));
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, paths.length) }, countNext));
+    this.assertActive();
+    for (const path of this.counts.keys()) if (!untracked.has(path)) this.counts.delete(path);
     const files = toChangedFiles(status, numstat, untracked, isExcluded, settings.showUntracked);
     const { added, deleted } = summarize(files);
     return { files, added, deleted, head, updatedAt: Date.now() };
   }
 
   private async countUntracked(path: string): Promise<UntrackedCount> {
+    if (isBinaryExtension(path)) return { added: 0, binary: true };
     const file = this.vault.getFileByPath(path);
     if (!file) return { added: 0, binary: false }; // Outside Obsidian's index, e.g. a hidden folder.
-    const limits = this.limits();
-    if (file.stat.size > limits.maxFileMiB * 1024 * 1024) return { added: 0, binary: false };
+    const { size, mtime } = file.stat;
+    if (size > this.limits().maxFileMiB * 1024 * 1024) return { added: 0, binary: false };
+    const cached = this.counts.get(path);
+    if (cached && cached.size === size && cached.mtime === mtime) return cached.value;
     try {
-      const extension = file.extension.toLowerCase();
-      if (TEXT_EXTENSIONS.has(extension)) {
+      let value: UntrackedCount;
+      if (isTextExtension(path)) {
         const text = await this.vault.cachedRead(file);
-        if (text.includes('\0')) return { added: 0, binary: true };
-        return { added: countLines(text), binary: false };
+        value = text.includes('\0') ? { added: 0, binary: true } : { added: countLines(text), binary: false };
+      } else {
+        const bytes = new Uint8Array(await this.vault.readBinary(file));
+        value = bytes.subarray(0, 8192).includes(0) ? { added: 0, binary: true }
+          : { added: countLines(new TextDecoder().decode(bytes)), binary: false };
       }
-      const bytes = new Uint8Array(await this.vault.readBinary(file));
-      if (bytes.subarray(0, 8192).includes(0)) return { added: 0, binary: true };
-      return { added: countLines(new TextDecoder().decode(bytes)), binary: false };
+      if (!this.controller.signal.aborted && Number.isFinite(mtime) && file.stat.mtime === mtime && file.stat.size === size) {
+        this.counts.set(path, { mtime, size, value });
+      }
+      return value;
     } catch {
       // One unreadable file must not hide the rest of the list.
       return { added: 0, binary: false };

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TFile } from 'obsidian';
 import { GitStatusError, GitStatusReader, type ChangesVault } from '../../src/changes/git-status';
 import { compileExcludes } from '../../src/changes/exclude';
@@ -30,7 +30,7 @@ function vaultAt(base: string): ChangesVault {
       try {
         const info = statSync(join(base, path));
         if (!info.isFile()) return null;
-        return { path, extension: extname(path).slice(1), stat: { size: info.size } } as unknown as TFile;
+        return { path, extension: extname(path).slice(1), stat: { size: info.size, mtime: info.mtimeMs } } as unknown as TFile;
       } catch {
         return null;
       }
@@ -149,6 +149,28 @@ describe('change set reads', () => {
           ['text-with-newline.md', 'U', 2, false],
           ['text.md', 'U', 2, false],
         ]);
+    } finally { status.dispose(); }
+  });
+
+  it('skips large attachments and reuses untracked counts only while the file is unchanged and listed', async () => {
+    await note('video.MP4', Buffer.alloc(3 * 1024 * 1024));
+    await note('new.md', 'one\n');
+    const vault = vaultAt(root);
+    const text = vi.spyOn(vault, 'cachedRead');
+    const binary = vi.spyOn(vault, 'readBinary');
+    const status = new GitStatusReader(root, () => 'git', vault);
+    try {
+      const first = await status.readChangeSet(settings, everything);
+      expect(first.files.find((file) => file.path === 'video.MP4')).toMatchObject({ binary: true, added: 0 });
+      expect((await status.readChangeSet(settings, everything)).added).toBe(1);
+      expect(text).toHaveBeenCalledTimes(1);
+      await note('new.md', 'one\ntwo\n');
+      expect((await status.readChangeSet(settings, everything)).added).toBe(2);
+      expect(text).toHaveBeenCalledTimes(2);
+      await status.readChangeSet(settings, () => true);
+      await status.readChangeSet(settings, everything);
+      expect(text).toHaveBeenCalledTimes(3);
+      expect(binary).not.toHaveBeenCalled();
     } finally { status.dispose(); }
   });
 

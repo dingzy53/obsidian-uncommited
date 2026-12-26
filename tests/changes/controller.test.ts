@@ -117,28 +117,34 @@ describe('changes controller', () => {
   });
 
   it('ignores vault events for excluded paths and refreshes for the rest', async () => {
-    const { host, emit } = makeHost({ excludePatterns: ['.obsidian/'] });
+    const { host, emit, ready } = makeHost({ excludePatterns: ['.obsidian/'] });
     const { reader, readChangeSet, calls } = deferredReader();
     controller = new ChangesController(host, reader);
     controller.load();
 
-    emit('create', { path: '.obsidian/app.json' });
+    emit('create', { path: 'startup.md' });
     await vi.advanceTimersByTimeAsync(750);
     expect(readChangeSet).not.toHaveBeenCalled();
 
-    emit('create', { path: 'note.md' });
+    ready();
     await vi.advanceTimersByTimeAsync(750);
     expect(readChangeSet).toHaveBeenCalledTimes(1);
     calls[0]!.resolve(emptySet());
     await flush();
 
+    emit('create', { path: '.obsidian/app.json' });
     emit('rename', { path: '.obsidian/renamed.json' }, '.obsidian/original.json');
     await vi.advanceTimersByTimeAsync(750);
     expect(readChangeSet).toHaveBeenCalledTimes(1);
 
-    emit('rename', { path: 'note-renamed.md' }, '.obsidian/original.json');
+    emit('create', { path: 'note.md' });
     await vi.advanceTimersByTimeAsync(750);
     expect(readChangeSet).toHaveBeenCalledTimes(2);
+    calls[1]!.resolve(emptySet());
+    await flush();
+    emit('rename', { path: 'note-renamed.md' }, '.obsidian/original.json');
+    await vi.advanceTimersByTimeAsync(750);
+    expect(readChangeSet).toHaveBeenCalledTimes(3);
   });
 
   it('refreshes on window focus and layout ready', async () => {
@@ -159,7 +165,7 @@ describe('changes controller', () => {
   });
 
   it('stops listening and disposes the reader on unload', async () => {
-    const { host, emit } = makeHost();
+    const { host, emit, ready } = makeHost();
     const { reader, readChangeSet, dispose } = deferredReader();
     const controllerToUnload = new ChangesController(host, reader);
     const listener = vi.fn();
@@ -168,6 +174,7 @@ describe('changes controller', () => {
     controllerToUnload.unload();
 
     expect(dispose).toHaveBeenCalledTimes(1);
+    ready();
     controllerToUnload.requestRefresh();
     emit('create', { path: 'note.md' });
     await vi.advanceTimersByTimeAsync(5_000);

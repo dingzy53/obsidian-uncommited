@@ -52,7 +52,6 @@ export class ChangesController extends Component {
   }
 
   onload(): void {
-    this.registerEvent(this.host.app.vault.on('create', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('modify', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('delete', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
@@ -60,7 +59,11 @@ export class ChangesController extends Component {
       this.requestRefresh();
     }));
     this.registerDomEvent(window, 'focus', () => this.requestRefresh());
-    this.host.app.workspace.onLayoutReady(() => this.requestRefresh());
+    this.host.app.workspace.onLayoutReady(() => {
+      if (this.stopped) return;
+      this.registerEvent(this.host.app.vault.on('create', (file: TAbstractFile) => this.onVaultChange(file.path)));
+      this.requestRefresh();
+    });
   }
 
   onunload(): void {

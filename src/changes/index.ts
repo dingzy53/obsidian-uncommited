@@ -59,7 +59,7 @@ export function installChanges(plugin: Plugin, deps: ChangesDeps): ChangesContro
       app: plugin.app,
       openDiff: (path, shouldFocus) => deps.openDiff(path, shouldFocus),
       openPlainDiff,
-    }).catch((error: unknown) => {
+    }, { focus }).catch((error: unknown) => {
       new Notice(error instanceof Error ? error.message : 'Unable to open this file.');
     });
 

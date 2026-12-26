@@ -2,6 +2,7 @@ import { editorInfoField, FileSystemAdapter, MarkdownView, Notice, Plugin, TFile
 import { editorDiffExtension } from './editor';
 import { GitBaselineReader, readGitBaseline, GitReadError, type BaselineRead, type GitBaseline } from './git';
 // fork: changes list
+import { matchesMarkdown } from './changes/open';
 import { installChanges } from './changes';
 import type { ChangesController } from './changes/controller';
 import { DEFAULT_CHANGES_SETTINGS, normalizeChangesSettings } from './changes/settings';
@@ -285,7 +286,8 @@ export default class BetterMdDiff extends Plugin {
       leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf('tab');
       await leaf.setViewState({ type: DIFF_VIEW, active: focus });
     }
-    await this.app.workspace.revealLeaf(leaf);
+    if (focus || leaf.isDeferred || !leaf.view.containerEl.isShown()) await this.app.workspace.revealLeaf(leaf);
+    if (this.stopped) return;
     if (leaf.view instanceof DiffPanel) {
       leaf.view.setFile(path);
       await this.refresh(path, true);
@@ -302,16 +304,19 @@ export default class BetterMdDiff extends Plugin {
   private async navigate(path: string, line: number, focus = true, center = false): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) { new Notice('The document was moved or deleted.'); return; }
-    const matches = this.app.workspace.getLeavesOfType('markdown').filter((candidate) => candidate.view instanceof MarkdownView && candidate.view.file?.path === path);
+    const matches = this.app.workspace.getLeavesOfType('markdown').filter((candidate) => matchesMarkdown(candidate, path));
     const recent = this.app.workspace.getMostRecentLeaf();
     const leaf = matches.find((candidate) => candidate === recent && candidate.view.containerEl.isShown())
       ?? matches.find((candidate) => candidate.view.containerEl.isShown())
       ?? matches[0] ?? this.app.workspace.getLeaf('tab');
+    if (leaf.isDeferred) await leaf.loadIfDeferred();
+    if (this.stopped) return;
     if (!focus && leaf.view instanceof MarkdownView && leaf.view.file?.path === path && leaf.view.containerEl.isShown()) {
       revealSourceLine(leaf, leaf.view, line, center);
       return;
     }
-    await leaf.openFile(file, { active: true, eState: { line } });
+    await leaf.openFile(file, { active: focus, eState: { line } });
+    if (this.stopped) return;
     leaf.setEphemeralState({ line });
     await this.app.workspace.revealLeaf(leaf);
     if (center && !this.stopped && leaf.view instanceof MarkdownView && leaf.view.file?.path === path) revealSourceLine(leaf, leaf.view, line, true);

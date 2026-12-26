@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { App } from 'obsidian';
+import type { App, WorkspaceLeaf } from 'obsidian';
 import { MarkdownView } from '../helpers/obsidian';
 import { openChangedFile } from '../../src/changes/open';
 import type { ChangedFile } from '../../src/changes/types';
@@ -36,6 +36,28 @@ describe('click routing', () => {
     expect(opened).toEqual([]);
     expect(openDiff).toHaveBeenCalledWith('note.md', true);
     expect(host.openPlainDiff).not.toHaveBeenCalled();
+  });
+
+  it('reveals a deferred tab instead of opening a duplicate', async () => {
+    const { host, opened } = makeHost({ 'note.md': { path: 'note.md' } });
+    const leaf = { isDeferred: true, view: {}, getViewState: () => ({ state: { file: 'note.md' } }) } as unknown as WorkspaceLeaf;
+    host.app.workspace.getLeavesOfType = () => [leaf];
+    const reveal = vi.fn(async () => {});
+    host.app.workspace.revealLeaf = reveal;
+    await openChangedFile(changed('note.md'), host, { focus: false });
+    expect(opened).toEqual([]);
+    expect(reveal).toHaveBeenCalledWith(leaf);
+    expect(host.openDiff).toHaveBeenCalledWith('note.md', false);
+  });
+
+  it('leaves focus in the changes list when the note is already visible', async () => {
+    const { host, opened, revealed } = makeHost({ 'note.md': { path: 'note.md' } }, ['note.md']);
+    const leaf = host.app.workspace.getLeavesOfType('markdown')[0]!;
+    leaf.view.containerEl = { isShown: () => true } as HTMLElement;
+    await openChangedFile(changed('note.md'), host, { focus: false });
+    expect(opened).toEqual([]);
+    expect(revealed).toEqual([]);
+    expect(host.openDiff).toHaveBeenCalledWith('note.md', false);
   });
 
   it('opens a Markdown note in the current tab when it is not open yet', async () => {

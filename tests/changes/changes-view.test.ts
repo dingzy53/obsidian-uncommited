@@ -243,6 +243,29 @@ describe('changes view', () => {
     expect(view.contentEl.querySelector('.unc-tree')).toBe(tree);
   });
 
+  it('keeps collapsed folders while temporarily filtered or clean', async () => {
+    const files = [changed('a/b.md', 'M')];
+    const setup = makeView({ status: 'ready', set: readySet(files) }, {
+      settings: { ...DEFAULT_CHANGES_SETTINGS, collapsedFolders: ['a'] },
+    });
+    view = setup.view;
+    await view.onOpen();
+    expect(view.contentEl.querySelector('[aria-label="Expand all folders"]')).not.toBeNull();
+    setup.emit({ status: 'ready', set: readySet([changed('other.md', 'U')]) });
+    setup.emit({ status: 'ready', set: readySet([]) });
+    setup.emit({ status: 'ready', set: readySet(files) });
+    expect(row(view, 'a').getAttribute('aria-expanded')).toBe('false');
+    expect(row(view, 'a/b.md')).toBeNull();
+  });
+
+  it('can retry transient failures from the empty pane', async () => {
+    const setup = makeView({ status: 'error', kind: 'timeout', message: 'Git took too long.' });
+    view = setup.view;
+    await view.onOpen();
+    view.contentEl.querySelector('button')!.click();
+    expect(setup.controller.refreshNow).toHaveBeenCalledTimes(1);
+  });
+
   it('collapses and expands every folder from the header', async () => {
     const setup = makeView({ status: 'ready', set: readySet([changed('a/b/c.md', 'M'), changed('d/e.md', 'M')]) });
     view = setup.view;

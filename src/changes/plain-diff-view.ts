@@ -3,7 +3,8 @@ import { computeDiff } from '../diff';
 import type { DiffSettings } from '../options';
 import { isBinaryExtension } from './git-status';
 import type { ChangesController } from './controller';
-import type { ChangedFile, ChangeStatus } from './types';
+import { BADGE_LABEL, fileName } from './model';
+import type { ChangedFile } from './types';
 
 export const PLAIN_DIFF_VIEW = 'uncommitted-plain-diff-view';
 export const PLAIN_DIFF_ICON = 'file-text';
@@ -12,19 +13,6 @@ export interface PlainDiffViewHost {
   controller: ChangesController;
   app: App;
   settings(): DiffSettings;
-}
-
-const BADGE_LABEL: Record<ChangeStatus, string> = {
-  A: 'Added',
-  M: 'Modified',
-  D: 'Deleted',
-  R: 'Renamed',
-  U: 'Untracked',
-  '!': 'Conflict',
-};
-
-function fileName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1);
 }
 
 function folderName(path: string): string {

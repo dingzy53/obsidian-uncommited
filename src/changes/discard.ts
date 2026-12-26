@@ -1,5 +1,6 @@
 import { MarkdownView, Modal, Notice, TFolder, normalizePath, type App, type TFile } from 'obsidian';
 import { normalizeText } from '../diff';
+import { fileName } from './model';
 import type { ChangedFile } from './types';
 
 export interface DiscardDeps {
@@ -20,10 +21,6 @@ export interface Snapshot {
 const STALE = 'The file changed since the dialog opened. Nothing was discarded.';
 const NO_HEAD = 'This file has no committed version to restore.';
 const UNINDEXED = 'This file is not indexed by Obsidian. Use Git in a terminal for this file.';
-
-function fileName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1);
-}
 
 function sameHead(left: Buffer | null, right: Buffer | null): boolean {
   if (left === null || right === null) return left === right;

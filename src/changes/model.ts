@@ -1,5 +1,18 @@
 import type { ChangeStatus, ChangedFile } from './types';
 
+export const BADGE_LABEL: Record<ChangeStatus, string> = {
+  A: 'Added',
+  M: 'Modified',
+  D: 'Deleted',
+  R: 'Renamed',
+  U: 'Untracked',
+  '!': 'Conflict',
+};
+
+export function fileName(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
 export type RawEntryKind = 'ordinary' | 'rename' | 'unmerged' | 'untracked';
 
 export interface RawEntry {
@@ -114,8 +127,10 @@ export function parseNumstat(output: string): Map<string, NumstatEntry> {
   return result;
 }
 
+const pathOrder = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
 export function comparePaths(left: string, right: string): number {
-  return left.localeCompare(right, undefined, { sensitivity: 'base', numeric: true })
+  return pathOrder.compare(left, right)
     || (left < right ? -1 : left > right ? 1 : 0);
 }
 

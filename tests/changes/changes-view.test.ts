@@ -179,6 +179,35 @@ describe('changes view', () => {
     expect(menu.items[3]).toMatchObject({ isLabel: true, title: 'Resolve the conflict first.' });
   });
 
+  it('uses the event window for navigation, menu placement and clipboard access in a pop-out', async () => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const doc = frame.contentDocument!;
+    installObsidianDom(doc);
+    const win = doc.defaultView!;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const setup = makeView({ status: 'ready', set: readySet([changed('a.md', 'M'), changed('b.md', 'M')]) });
+    view = setup.view;
+    const contentEl = doc.createElement('div');
+    doc.body.append(contentEl);
+    Object.assign(view, { contentEl });
+    await view.onOpen();
+    const first = row(view, 'a.md');
+    const second = row(view, 'b.md');
+    first.focus();
+    first.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(doc.activeElement).toBe(second);
+    expect(second.classList.contains('has-focus')).toBe(true);
+    const position = vi.spyOn(Menu.prototype, 'showAtPosition');
+    try {
+      second.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true }));
+      expect(position).toHaveBeenCalledWith(expect.any(Object), doc);
+      Menu.instances.at(-1)!.items.find((item) => item.title === 'Copy vault location')!.callback?.();
+      expect(writeText).toHaveBeenCalledWith('b.md');
+    } finally { position.mockRestore(); }
+  });
+
   it('copies the vault location and toggles folders from the folder menu', async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });

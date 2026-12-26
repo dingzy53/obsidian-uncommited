@@ -123,7 +123,8 @@ export class ChangesView extends ItemView {
     });
     this.treeEl.addEventListener('focusout', (event) => {
       const next = event.relatedTarget;
-      if (!(next instanceof Node) || !this.treeEl?.contains(next)) {
+      const win = this.treeEl?.ownerDocument.defaultView;
+      if (!win || !(next instanceof win.Node) || !this.treeEl?.contains(next)) {
         for (const row of this.visibleRows()) row.removeClass('has-focus');
       }
     });
@@ -316,7 +317,7 @@ export class ChangesView extends ItemView {
         .setIcon(expanded ? 'chevrons-down-up' : 'chevrons-up-down').onClick(() => row.click()));
     }
     // Not "Copy path": the upstream lint config treats PATH as an acronym and forbids disabling the rule.
-    menu.addItem((item) => item.setSection('action').setTitle('Copy vault location').setIcon('copy').onClick(() => { void this.copyPath(path); }));
+    menu.addItem((item) => item.setSection('action').setTitle('Copy vault location').setIcon('copy').onClick(() => { void this.copyPath(path, row.ownerDocument); }));
     if (file) this.addDiscardItems(menu, file);
 
     row.addClass('has-active-menu');
@@ -325,7 +326,7 @@ export class ChangesView extends ItemView {
       menu.showAtMouseEvent(event);
     } else {
       const rect = row.getBoundingClientRect();
-      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+      menu.showAtPosition({ x: rect.left, y: rect.bottom }, row.ownerDocument);
     }
   }
 
@@ -343,9 +344,11 @@ export class ChangesView extends ItemView {
     if (!allowed) menu.addItem((item) => item.setSection('danger').setIsLabel(true).setTitle(reason));
   }
 
-  private async copyPath(path: string): Promise<void> {
+  private async copyPath(path: string, doc: Document): Promise<void> {
     try {
-      await navigator.clipboard.writeText(path);
+      const clipboard = doc.defaultView?.navigator.clipboard;
+      if (!clipboard) throw new Error('Clipboard unavailable.');
+      await clipboard.writeText(path);
       new Notice('Copied to the clipboard.');
     } catch {
       new Notice('Unable to copy to the clipboard.');
@@ -359,7 +362,8 @@ export class ChangesView extends ItemView {
 
   private rowFromEvent(event: Event): HTMLElement | null {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return null;
+    const win = this.treeEl?.ownerDocument.defaultView;
+    if (!win || !(target instanceof win.Element)) return null;
     const row = target.closest<HTMLElement>('.tree-item-self[data-path]');
     return row && this.treeEl?.contains(row) ? row : null;
   }

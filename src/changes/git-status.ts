@@ -7,6 +7,8 @@ import { DEFAULT_SETTINGS, type DocumentLimits } from '../options';
 import { parseNumstat, parsePorcelainV2, summarize, toChangedFiles, type UntrackedCount } from './model';
 import type { ChangeSet, ChangesErrorKind, ChangesSettings } from './types';
 
+import { gitEnvironment } from '../git-environment';
+
 const exec = promisify(execFile);
 
 /** Empty tree object; the diff base for a repository with no commits yet. */
@@ -89,7 +91,8 @@ export class GitStatusReader {
   private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number, signal?: AbortSignal): Promise<string | Buffer> {
     this.assertActive();
     try {
-      const result = await exec(this.gitPath(), args, {
+      const executable = this.gitPath();
+      const result = await exec(executable, args, {
         cwd: this.vaultRoot,
         encoding,
         windowsHide: true,
@@ -97,7 +100,7 @@ export class GitStatusReader {
         signal: signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal,
         timeout: 8_000,
         maxBuffer,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' },
+        env: gitEnvironment(executable),
       }) as unknown as { stdout: string | Buffer };
       return result.stdout;
     } catch (error) {

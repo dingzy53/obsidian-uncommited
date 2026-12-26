@@ -6,6 +6,8 @@ import { assertTextSize } from './diff';
 import { DEFAULT_SETTINGS, type DocumentLimits } from './options';
 import { PluginError, type ErrorValues } from './errors';
 
+import { gitEnvironment } from './git-environment';
+
 const exec = promisify(execFile);
 
 export interface GitBaseline {
@@ -66,7 +68,7 @@ export class GitBaselineReader {
       const { stdout } = await exec(this.gitPath, args, {
         cwd, encoding: 'utf8', windowsHide: true, shell: false,
         signal: this.controller.signal, timeout: 8_000, maxBuffer: this.limits.maxFileMiB * 1024 * 1024 + 64 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' },
+        env: gitEnvironment(this.gitPath),
       });
       return stdout;
     } catch (error) {

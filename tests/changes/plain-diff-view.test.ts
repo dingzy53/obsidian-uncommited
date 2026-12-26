@@ -19,7 +19,7 @@ function readySet(files: ChangedFile[]): ChangeSet {
 function makeView(file: ChangedFile, options: {
   head?: Buffer | null;
   headSize?: number;
-  content?: string;
+  content?: string | Buffer;
   size?: number;
   missing?: boolean;
   state?: ChangesState;
@@ -32,14 +32,14 @@ function makeView(file: ChangedFile, options: {
     subscribe: () => () => {},
     headBlob, headSize,
   } as unknown as ChangesController;
-  const target = options.missing ? null : { path: file.path, stat: { size: options.size ?? Buffer.byteLength(options.content ?? '') } };
+  const target = options.missing ? null : { path: file.path, stat: { mtime: 1, size: options.size ?? Buffer.byteLength(options.content ?? '') } };
   const app = {
-    vault: { getFileByPath: () => target, cachedRead: async () => options.content ?? '' },
+    vault: { getFileByPath: () => target, readBinary: async () => new Uint8Array(Buffer.from(options.content ?? '')).buffer },
   } as unknown as App;
   const settings = { ...DEFAULT_SETTINGS };
   const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings });
   document.body.append(view.contentEl);
-  return { view, settings, headBlob, headSize };
+  return { view, settings, headBlob, headSize, target };
 }
 
 let view: PlainDiffView | undefined;
@@ -94,6 +94,46 @@ describe('plain diff view', () => {
     expect(setup.headBlob).not.toHaveBeenCalled();
     expect(setup.headSize).toHaveBeenCalledWith('old.pdf');
     expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('HEAD 40.0 MiB → current 50.0 MiB');
+  });
+
+  it('keeps the same DOM on unrelated refreshes and restores scroll after target changes', async () => {
+    const setup = makeView(changed('a.txt', 'M'), { content: 'updated' });
+    view = setup.view;
+    await view.setPath('a.txt');
+    const body = view.contentEl.querySelector('.unc-plain-body')!;
+    body.scrollTop = 42;
+    body.scrollLeft = 9;
+    await view.setPath('a.txt');
+    expect(view.contentEl.querySelector('.unc-plain-body')).toBe(body);
+    expect(setup.headBlob).toHaveBeenCalledTimes(1);
+    setup.target!.stat.mtime++;
+    await view.setPath('a.txt');
+    expect(setup.headBlob).toHaveBeenCalledTimes(2);
+    expect(view.contentEl.querySelector('.unc-plain-body')).toMatchObject({ scrollTop: 42, scrollLeft: 9 });
+  });
+
+  it('retries failed reads and ignores late results after unloading', async () => {
+    const setup = makeView(changed('a.txt', 'M'));
+    setup.headBlob.mockRejectedValueOnce(new Error('Busy'));
+    view = setup.view;
+    await view.onOpen();
+    await view.setPath('a.txt');
+    expect(view.contentEl.textContent).toContain('Busy');
+    setup.headBlob.mockResolvedValueOnce(Buffer.from('before'));
+    const next = view.setPath('a.txt');
+    view.unload();
+    await next;
+    expect(setup.headBlob).toHaveBeenCalledTimes(2);
+    expect(view.contentEl.textContent).not.toContain('Busy');
+    expect(view.contentEl.textContent).not.toContain('before');
+  });
+
+  it.each(['head', 'content'] as const)('warns about invalid UTF-8 in %s', async (side) => {
+    const setup = makeView(changed('a.txt', 'M'), { [side]: Buffer.from([0xe9]) });
+    view = setup.view;
+    await view.setPath('a.txt');
+    expect(view.contentEl.textContent).toContain('Unsupported text encoding');
+    expect(view.contentEl.querySelector('.unc-diff-rows')).toBeNull();
   });
 
   it('reports binary files with both sizes', async () => {

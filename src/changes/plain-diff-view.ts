@@ -48,6 +48,8 @@ function formatBytes(bytes: number): string {
 export class PlainDiffView extends ItemView {
   private path?: string;
   private revision = 0;
+  private displayedPath?: string;
+  private signature?: string;
 
   constructor(leaf: WorkspaceLeaf, private readonly host: PlainDiffViewHost) {
     super(leaf);
@@ -83,6 +85,10 @@ export class PlainDiffView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.contentEl.addClass('unc-plain-diff');
+    this.register(() => {
+      this.revision++;
+      this.signature = undefined;
+    });
     this.register(this.host.controller.subscribe(() => { void this.render(); }));
     await this.render();
   }
@@ -95,25 +101,35 @@ export class PlainDiffView extends ItemView {
       badge.setAttribute('aria-label', BADGE_LABEL[file.status]);
     }
     title.createSpan({ cls: 'unc-plain-name', text: fileName(path) });
-    if (file) title.createSpan({ cls: 'unc-plain-counts', text: `+${file.added} −${file.deleted}` });
+    if (file) {
+      title.createSpan({ cls: 'unc-plain-counts', text: `+${file.added} −${file.deleted}` })
+        .setAttribute('aria-label', `${file.added} lines added, ${file.deleted} lines deleted`);
+    }
     header.createDiv({ cls: 'unc-plain-folder', text: file?.oldPath ? `${file.oldPath} → ${path}` : folderName(path) });
   }
 
-  private render(): Promise<void> {
-    const revision = ++this.revision;
-    return this.renderContent(revision);
-  }
-
-  private async renderContent(revision: number): Promise<void> {
+  private async render(): Promise<void> {
     const path = this.path;
     const state = this.host.controller.getState();
+    const file = state.status === 'ready' ? state.set.files.find((candidate) => candidate.path === path) : undefined;
+    const stat = file && this.host.app.vault.getFileByPath(file.path)?.stat;
+    const { maxFileMiB, maxLines, contextLines, gitPath } = this.host.settings();
+    const signature = file && state.status === 'ready'
+      ? JSON.stringify([state.set.head, file, stat?.mtime, stat?.size, maxFileMiB, maxLines, contextLines, gitPath])
+      : undefined;
+    if (signature && signature === this.signature) return;
+    const revision = ++this.revision;
+    this.signature = signature;
+    const previous = this.displayedPath === path ? this.contentEl.querySelector('.unc-plain-body') : null;
+    const top = previous?.scrollTop ?? 0;
+    const left = previous?.scrollLeft ?? 0;
+    this.displayedPath = path;
     this.contentEl.empty();
     this.contentEl.addClass('unc-plain-diff');
     if (!path) {
       this.contentEl.createDiv({ cls: 'pane-empty unc-state', text: 'No file selected' });
       return;
     }
-    const file = state.status === 'ready' ? state.set.files.find((candidate) => candidate.path === path) : undefined;
     this.renderHeader(path, file);
     const body = this.contentEl.createDiv({ cls: 'unc-plain-body' });
 
@@ -132,8 +148,12 @@ export class PlainDiffView extends ItemView {
     try {
       if (file.binary || isBinaryExtension(file.path)) await this.renderBinary(file, body, revision);
       else await this.renderText(file, body, revision);
+      if (revision !== this.revision) return;
+      body.scrollTop = top;
+      body.scrollLeft = left;
     } catch (error) {
       if (revision !== this.revision) return;
+      this.signature = undefined;
       body.createDiv({ cls: 'pane-empty unc-state unc-error-message', text: error instanceof Error ? error.message : 'Unable to read this file.' });
     }
   }
@@ -174,21 +194,28 @@ export class PlainDiffView extends ItemView {
       this.renderTooLarge(body, headSize, currentSize);
       return;
     }
-    const before = head?.toString('utf8') ?? '';
-    let after = '';
+    let current: Uint8Array | undefined;
     if (target) {
       try {
-        after = await this.host.app.vault.cachedRead(target);
+        current = new Uint8Array(await this.host.app.vault.readBinary(target));
       } catch {
-        if (revision !== this.revision) return;
-        body.createDiv({ cls: 'pane-empty unc-state unc-error-message', text: 'Unable to read the current file.' });
-        return;
+        throw new Error('Unable to read the current file.');
       }
       if (revision !== this.revision) return;
-      if (after.includes('\0')) {
+      if (current.includes(0)) {
         this.renderBinarySizes(file, body, head?.length ?? null);
         return;
       }
+    }
+    let before: string;
+    let after: string;
+    try {
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      before = decoder.decode(head ?? undefined);
+      after = decoder.decode(current);
+    } catch {
+      body.createDiv({ cls: 'unc-plain-notice', text: 'Unsupported text encoding. Use Git to compare the original bytes.' });
+      return;
     }
 
     let diff;

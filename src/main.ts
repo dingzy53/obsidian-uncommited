@@ -10,6 +10,8 @@ import type { ChangesSettings } from './changes/types';
 import { DIFF_ICON, DIFF_VIEW, DiffPanel } from './panel';
 import { DiffSettingTab } from './settings';
 import { DEFAULT_SETTINGS, normalizeSettings, type DiffSettings } from './options';
+import { BackgroundDiff } from './background-diff';
+import workerSource from 'bmd:diff-worker';
 import { DiffStore, type ReadyDiffState } from './store';
 import { normalizeText, type LineChange } from './diff';
 import { executeChangeRevert } from './revert';
@@ -51,7 +53,9 @@ export default class BetterMdDiff extends Plugin {
     }
     this.reader = new GitBaselineReader(adapter.getBasePath(), this.settings.gitPath, this.settings);
     this.register(() => this.reader.dispose());
-    this.store = new DiffStore((path) => this.readBaselineWithUntracked(path), this.settings.contextLines, this.settings);
+    const background = new BackgroundDiff(workerSource);
+    this.register(() => background.dispose());
+    this.store = new DiffStore((path) => this.readBaselineWithUntracked(path), this.settings.contextLines, this.settings, background.compute);
     this.register(() => this.store.dispose());
     this.registerView(DIFF_VIEW, (leaf) => new DiffPanel(leaf, {
       store: this.store,
@@ -373,7 +377,8 @@ export default class BetterMdDiff extends Plugin {
     if (this.stopped) return;
     this.changesController?.requestRefresh();
     this.restartPolling();
-    this.store.updatePresentation(this.settings.contextLines, this.settings);
+    await this.store.updatePresentation(this.settings.contextLines, this.settings);
+    if (this.stopped) return;
     if (this.appliedReadSettings.gitPath !== this.settings.gitPath || this.appliedReadSettings.maxFileMiB !== this.settings.maxFileMiB || this.appliedReadSettings.maxLines !== this.settings.maxLines) {
       this.appliedReadSettings = { ...this.settings };
       this.revertModal?.close();

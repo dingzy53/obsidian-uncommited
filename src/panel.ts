@@ -243,9 +243,10 @@ export class DiffPanel extends ItemView {
     this.contentEl.toggleClass('bmd-no-inline-highlights', !settings.inlineHighlights);
     this.contentEl.toggleClass('bmd-hide-whitespace', !settings.showWhitespace);
     const state = this.path ? this.host.store.get(this.path) : undefined;
-    if (state?.status === 'ready' && this.rendered && state !== this.rendered && this.hasTextSelection()) {
+    if (this.rendered && (state?.status === 'pending' || (state?.status === 'ready' && state !== this.rendered && this.hasTextSelection()))) {
+      // Preserve selection and scroll, but block actions until the new snapshot is ready.
       this.pendingRender = true;
-      this.setFeedback('Content has changed. Finish selecting text to update the view.');
+      this.setFeedback(state.status === 'pending' ? 'Calculating changes…' : 'Content has changed. Finish selecting text to update the view.');
       for (const item of this.items) { item.revert.disabled = true; item.jump.disabled = true; }
       this.updateProgress(); return;
     }
@@ -255,7 +256,7 @@ export class DiffPanel extends ItemView {
       this.body.empty(); this.summaryKey = undefined;
       this.summary.empty();
       if (this.path) this.renderFileInfo(this.path);
-      this.summary.createDiv({ cls: 'bmd-message', text: !this.path ? 'Open a Markdown note to view its Git diff.' : state?.status === 'error' ? state.message : 'Reading Git…' });
+      this.summary.createDiv({ cls: 'bmd-message', text: !this.path ? 'Open a Markdown note to view its Git diff.' : state?.status === 'error' ? state.message : state?.status === 'pending' ? 'Calculating changes…' : 'Reading Git…' });
       this.updateProgress(); return;
     }
     const digits = String(Math.max(state.diff.lineCount, state.diff.lineCount - state.diff.added + state.diff.deleted)).length;
@@ -314,7 +315,7 @@ export class DiffPanel extends ItemView {
       const key = JSON.stringify(hunk.rows.map((row) => [row.kind, row.text, row.noNewline]));
       return { hunk, key, card: buckets.get(key)?.shift() };
     });
-    const highlights = highlightHunks(plans.filter((plan) => !plan.card).map((plan) => plan.hunk));
+    const highlights = state.diff.highlights ?? highlightHunks(plans.filter((plan) => !plan.card).map((plan) => plan.hunk));
     this.clearCurrentRow(); this.rowElements.clear(); this.rowPairs.clear();
     for (const unused of buckets.values()) for (const card of unused) card.element.remove();
     this.body.querySelector('.bmd-empty')?.remove();

@@ -207,3 +207,13 @@ describe('changes controller', () => {
     await flush();
   });
 });
+
+it('disables discard for unsupported modes and hidden or unindexed deletions', () => {
+  const { host } = makeHost();
+  const instance = new ChangesController(host, deferredReader().reader);
+  const deleted = { path: 'a.md', status: 'D' as const, added: 0, deleted: 1, binary: false };
+  expect(instance.canDiscard(deleted)).toBe(true);
+  expect(instance.canDiscard({ ...deleted, unsupported: true })).toBe(false);
+  expect(instance.canDiscard({ ...deleted, path: '.gitignore' })).toBe(false);
+  expect(instance.canDiscard({ ...deleted, path: 'docs/.hidden/a.md' })).toBe(false);
+});

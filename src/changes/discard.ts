@@ -1,4 +1,5 @@
 import { MarkdownView, Modal, Notice, TFolder, normalizePath, type App, type TFile } from 'obsidian';
+import { normalizeText } from '../diff';
 import type { ChangedFile } from './types';
 
 export interface DiscardDeps {
@@ -47,12 +48,36 @@ function openEditView(app: App, path: string): MarkdownView | undefined {
   const views = app.workspace.getLeavesOfType('markdown')
     .map((leaf) => leaf.view)
     .filter((view): view is MarkdownView =>
-      view instanceof MarkdownView && view.file?.path === path && view.getMode() === 'source' && view.containerEl.isShown());
-  return views[0];
+      view instanceof MarkdownView && view.file?.path === path && view.getMode() === 'source');
+  const first = views[0];
+  if (!first) return;
+  const value = normalizeText(first.getViewData());
+  if (views.some((view) => normalizeText(view.editor.getValue()) !== value || normalizeText(view.getViewData()) !== value)) {
+    throw new Error('The editor is not synchronized. Save the note and try again.');
+  }
+  return views.find((view) => view.containerEl.isShown()) ?? first;
 }
 
-function checkStat(snapshot: Snapshot, file: TFile): void {
-  if (!snapshot.stat || snapshot.stat.size !== file.stat.size || snapshot.stat.mtime !== file.stat.mtime) throw new Error(STALE);
+/** TFile.stat can still reflect the last vault event after an external edit. */
+async function diskSnapshot(app: App, file: TFile): Promise<NonNullable<Snapshot['stat']>> {
+  const path = file.path;
+  const disk = openEditView(app, path) ? await app.vault.read(file) : undefined;
+  const info = await app.vault.adapter.stat(path);
+  if (!info || info.type !== 'file' || file.path !== path) throw new Error(STALE);
+  const view = openEditView(app, path);
+  if (view && (disk === undefined || normalizeText(disk) !== normalizeText(view.editor.getValue()))) {
+    throw new Error('Save the open note before discarding it as bytes or moving it to trash.');
+  }
+  return { size: info.size, mtime: info.mtime };
+}
+
+async function checkStat(app: App, snapshot: Snapshot, file: TFile): Promise<void> {
+  const current = await diskSnapshot(app, file);
+  if (!snapshot.stat || snapshot.stat.size !== current.size || snapshot.stat.mtime !== current.mtime) throw new Error(STALE);
+}
+
+async function checkMissing(app: App, path: string): Promise<void> {
+  if (app.vault.getAbstractFileByPath(path) || await app.vault.adapter.stat(path)) throw new Error(STALE);
 }
 
 async function ensureParentFolders(app: App, path: string, signal?: AbortSignal): Promise<void> {
@@ -70,16 +95,18 @@ async function ensureParentFolders(app: App, path: string, signal?: AbortSignal)
 }
 
 async function capture(app: App, file: ChangedFile, head: Buffer | null): Promise<Snapshot> {
+  if (file.path.split('/').some((part) => part.startsWith('.'))) throw new Error(UNINDEXED);
   if ((file.status === 'D' || file.status === 'M') && head === null) throw new Error(NO_HEAD);
   if ((file.status === 'A' || file.status === 'U') && head !== null) throw new Error(STALE);
   if (file.status === 'D') {
-    if (app.vault.getFileByPath(file.path)) throw new Error(STALE);
+    await checkMissing(app, file.path);
     return { head };
   }
   const target = app.vault.getFileByPath(file.path);
   if (!target) throw new Error(UNINDEXED);
-  if (restoresBytes(file, head)) return { head, stat: { size: target.stat.size, mtime: target.stat.mtime } };
-  if (file.status === 'A' || file.status === 'U') return { head, stat: { size: target.stat.size, mtime: target.stat.mtime } };
+  if (restoresBytes(file, head) || file.status === 'A' || file.status === 'U') {
+    return { head, stat: await diskSnapshot(app, target) };
+  }
   const view = openEditView(app, file.path);
   return { head, text: view ? view.getViewData() : await app.vault.read(target) };
 }
@@ -97,6 +124,7 @@ function effectText(file: ChangedFile): string {
  */
 export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps: DiscardDeps, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
+  if (file.path.split('/').some((part) => part.startsWith('.'))) throw new Error(UNINDEXED);
   if (file.unsupported) throw new Error("Discard isn't available for this file.");
   const { app } = deps;
   const head = await deps.headBlob(file.path, signal);
@@ -109,7 +137,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     if (!target) throw new Error(STALE);
     if (snapshot.stat) {
       if (!head) throw new Error(NO_HEAD);
-      checkStat(snapshot, target);
+      await checkStat(app, snapshot, target);
       signal?.throwIfAborted();
       await app.vault.modifyBinary(target, toArrayBuffer(head));
       return;
@@ -117,7 +145,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     const view = openEditView(app, file.path);
     const current = view ? view.getViewData() : await app.vault.read(target);
     signal?.throwIfAborted();
-    if (snapshot.text === undefined || current !== snapshot.text) throw new Error(STALE);
+    if (target.path !== file.path || snapshot.text === undefined || current !== snapshot.text) throw new Error(STALE);
     if (!head) throw new Error(NO_HEAD);
     const text = head.toString('utf8');
     if (view) {
@@ -130,7 +158,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     } else {
       await app.vault.process(target, (latest) => {
         signal?.throwIfAborted();
-        if (latest !== snapshot.text) throw new Error(STALE);
+        if (target.path !== file.path || latest !== snapshot.text || openEditView(app, file.path)) throw new Error(STALE);
         return text;
       });
     }
@@ -138,9 +166,10 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
   }
 
   if (file.status === 'D') {
-    if (app.vault.getFileByPath(file.path)) throw new Error(STALE);
+    await checkMissing(app, file.path);
     if (!head) throw new Error(NO_HEAD);
     await ensureParentFolders(app, file.path, signal);
+    await checkMissing(app, file.path);
     signal?.throwIfAborted();
     if (restoresBytes(file, head)) await app.vault.createBinary(file.path, toArrayBuffer(head));
     else await app.vault.create(file.path, head.toString('utf8'));
@@ -150,7 +179,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
   if (file.status === 'A' || file.status === 'U') {
     const target = app.vault.getFileByPath(file.path);
     if (!target) throw new Error(UNINDEXED);
-    checkStat(snapshot, target);
+    await checkStat(app, snapshot, target);
     signal?.throwIfAborted();
     await app.fileManager.trashFile(target);
     return;

@@ -89,6 +89,7 @@ export function changesSettingGroup(plugin: ChangesSettingsHost): ChangesSetting
       },
       {
         name: 'Show change count in status bar',
+        desc: 'Controls the vault total. The active note has its own line counts.',
         render: (setting) => {
           setting.addToggle((toggle) => toggle.setValue(plugin.changesSettings.showStatusBar).onChange(async (value) => {
             plugin.changesSettings.showStatusBar = value;

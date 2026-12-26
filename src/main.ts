@@ -42,6 +42,7 @@ export default class BetterMdDiff extends Plugin {
   async onload(): Promise<void> {
     // fork: read both upstream settings and the changes list settings once.
     const raw = await this.loadData() as Record<string, unknown> | null;
+    if (this.stopped) return;
     this.changesSettings = normalizeChangesSettings(raw?.changes, this.changesDefaults());
     this.appliedShowUntracked = this.changesSettings.showUntracked;
     this.settings = normalizeSettings(raw);
@@ -51,20 +52,26 @@ export default class BetterMdDiff extends Plugin {
       new Notice('Uncommitted works with local repositories on desktop only.');
       return;
     }
+    try {
+      this.registerView(DIFF_VIEW, (leaf) => new DiffPanel(leaf, {
+        store: this.store,
+        settings: () => this.settings,
+        currentPath: () => this.selectedPath,
+        refresh: (path) => this.refresh(path, true),
+        navigate: (path, line, focus, center) => { void this.navigate(path, line, focus, center); },
+        revert: (snapshot, change) => this.confirmRevert(snapshot, change),
+      }));
+    } catch (error) {
+      if (!(error instanceof Error) || !/already|duplicate|existing view/i.test(error.message)) throw error;
+      new Notice('The diff view is already registered. Disable Better MD Diff and reload Uncommitted.');
+      return;
+    }
     this.reader = new GitBaselineReader(adapter.getBasePath(), this.settings.gitPath, this.settings);
     this.register(() => this.reader.dispose());
     const background = new BackgroundDiff(workerSource);
     this.register(() => background.dispose());
     this.store = new DiffStore((path) => this.readBaselineWithUntracked(path), this.settings.contextLines, this.settings, background.compute);
     this.register(() => this.store.dispose());
-    this.registerView(DIFF_VIEW, (leaf) => new DiffPanel(leaf, {
-      store: this.store,
-      settings: () => this.settings,
-      currentPath: () => this.selectedPath,
-      refresh: (path) => this.refresh(path, true),
-      navigate: (path, line, focus, center) => { void this.navigate(path, line, focus, center); },
-      revert: (snapshot, change) => this.confirmRevert(snapshot, change),
-    }));
     this.registerEditorExtension(editorDiffExtension({
       store: this.store,
       getPath: (view) => view.state.field(editorInfoField, false)?.file?.path,
@@ -229,6 +236,8 @@ export default class BetterMdDiff extends Plugin {
       if (!this.stopped && this.contentReads.get(path) === request) await this.store.refresh(path, content, force, readBaseline);
     } catch (error) {
       if (!this.stopped && this.contentReads.get(path) === request) this.store.reportError(path, error instanceof Error ? error.message : 'Failed to read the document.');
+    } finally {
+      if (this.contentReads.get(path) === request) this.contentReads.delete(path);
     }
   }
 
@@ -368,7 +377,14 @@ export default class BetterMdDiff extends Plugin {
 
   private restartPolling(): void {
     window.clearInterval(this.gitPollTimer);
-    if (!this.stopped) this.gitPollTimer = window.setInterval(() => { if (activeDocument.visibilityState !== 'hidden') void this.refreshOpenFiles(false); }, this.settings.gitPollSeconds * 1000);
+    if (!this.stopped) this.gitPollTimer = window.setInterval(() => {
+      if (this.stopped || activeDocument.visibilityState === 'hidden') return;
+      if (this.settings.showMarkers || this.app.workspace.getLeavesOfType(DIFF_VIEW).length) {
+        void this.refreshOpenFiles(false);
+      } else if (this.selectedPath && this.status?.isConnected && !this.refreshing && !this.contentReads.has(this.selectedPath)) {
+        void this.refresh(this.selectedPath, true);
+      }
+    }, this.settings.gitPollSeconds * 1000);
   }
 
   async applySettings(): Promise<void> {

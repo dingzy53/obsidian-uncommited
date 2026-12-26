@@ -240,7 +240,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
   const mode = process.argv[2];
   if (mode === 'clean') process.stdout.write(input.toString().startsWith('fake:') ? input : 'fake:' + input.toString('base64'));
   else if (mode === 'smudge') process.stdout.write(Buffer.from(input.toString().slice(5), 'base64'));
-  else if (mode === 'config') process.stdout.write(execFileSync('git', ['config', '--get-regexp', '^lfs[.]']));
+  else if (mode === 'config') process.stdout.write(execFileSync('git', ['config', '--get-regexp', '^lfs[.]'], { stdio: ['ignore', 'pipe', 'pipe'] }));
   else if (mode === 'large') process.stdout.write(Buffer.alloc(33 * 1024 * 1024));
   else process.exit(1);
 });

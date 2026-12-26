@@ -1,8 +1,25 @@
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReviewStorage } from '../src/review-storage';
+
+// Some test runners reserve an empty read-only .git directory directly
+// under the OS temp root. That placeholder is outside the fixture. Keep all
+// checks inside the fixture (including empty .git directories) real.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    async lstat(path: string) {
+      const info = await fs.lstat(path);
+      if (path === join(tmpdir(), '.git') && info.isDirectory() && !(info.mode & 0o222) && !(await fs.readdir(path)).length) {
+        throw Object.assign(new Error('Outside the test fixture'), { code: 'ENOENT' });
+      }
+      return info;
+    },
+  };
+});
 
 let root: string, vault: string, data: string;
 const stores: ReviewStorage[] = [];

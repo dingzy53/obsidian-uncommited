@@ -63,12 +63,18 @@ export function installChanges(plugin: Plugin, deps: ChangesDeps): ChangesContro
       new Notice(error instanceof Error ? error.message : 'Unable to open this file.');
     });
 
+  let activeDiscard: DiscardModal | undefined;
+  plugin.register(() => activeDiscard?.close());
   const discard = (file: ChangedFile): void => {
-    new DiscardModal(plugin.app, file, {
+    activeDiscard?.close();
+    const modal = new DiscardModal(plugin.app, file, {
       app: plugin.app,
-      headBlob: (path) => controller.headBlob(path),
+      headBlob: (path, signal) => controller.headBlob(path, signal),
       refresh: () => controller.requestRefresh(),
-    }).open();
+      onClose: () => { if (activeDiscard === modal) activeDiscard = undefined; },
+    });
+    activeDiscard = modal;
+    modal.open();
   };
 
   const openSettings = (): void => {

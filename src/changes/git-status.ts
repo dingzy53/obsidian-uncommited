@@ -86,7 +86,7 @@ export class GitStatusReader {
     this.controller.abort();
   }
 
-  private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number): Promise<string | Buffer> {
+  private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number, signal?: AbortSignal): Promise<string | Buffer> {
     this.assertActive();
     try {
       const result = await exec(this.gitPath(), args, {
@@ -94,7 +94,7 @@ export class GitStatusReader {
         encoding,
         windowsHide: true,
         shell: false,
-        signal: this.controller.signal,
+        signal: signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal,
         timeout: 8_000,
         maxBuffer,
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' },
@@ -129,8 +129,8 @@ export class GitStatusReader {
     return typeof output === 'string' ? output : output.toString('utf8');
   }
 
-  private async runBuffer(args: string[], maxBuffer = 32 * 1024 * 1024): Promise<Buffer> {
-    const output = await this.execRaw(args, 'buffer', maxBuffer);
+  private async runBuffer(args: string[], signal?: AbortSignal): Promise<Buffer> {
+    const output = await this.execRaw(args, 'buffer', 32 * 1024 * 1024, signal);
     return Buffer.isBuffer(output) ? output : Buffer.from(output);
   }
 
@@ -238,12 +238,14 @@ export class GitStatusReader {
   }
 
   /** HEAD content of one path as Git would check it out. Missing and unborn paths return null. */
-  async readHeadBlob(path: string): Promise<Buffer | null> {
+  async readHeadBlob(path: string, signal?: AbortSignal): Promise<Buffer | null> {
+    signal?.throwIfAborted();
     const oid = await this.headObject(path);
+    signal?.throwIfAborted();
     if (!oid) return null;
     let content: Buffer;
     try {
-      content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid]);
+      content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid], signal);
     } catch (error) {
       if (!(error instanceof GitStatusError)) throw error;
       if (error.kind === 'too-large') throw new GitStatusError('too-large', TOO_LARGE_TO_READ);

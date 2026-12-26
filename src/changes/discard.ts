@@ -3,8 +3,9 @@ import type { ChangedFile } from './types';
 
 export interface DiscardDeps {
   app: App;
-  headBlob(path: string): Promise<Buffer | null>;
+  headBlob(path: string, signal?: AbortSignal): Promise<Buffer | null>;
   refresh(): void;
+  onClose?(): void;
 }
 
 export interface Snapshot {
@@ -54,13 +55,14 @@ function checkStat(snapshot: Snapshot, file: TFile): void {
   if (!snapshot.stat || snapshot.stat.size !== file.stat.size || snapshot.stat.mtime !== file.stat.mtime) throw new Error(STALE);
 }
 
-async function ensureParentFolders(app: App, path: string): Promise<void> {
+async function ensureParentFolders(app: App, path: string, signal?: AbortSignal): Promise<void> {
   const slash = path.lastIndexOf('/');
   if (slash < 0) return;
   const parts = normalizePath(path.slice(0, slash)).split('/');
   let current = '';
   for (const part of parts) {
     current = current ? `${current}/${part}` : part;
+    signal?.throwIfAborted();
     const existing = app.vault.getAbstractFileByPath(current);
     if (!existing) await app.vault.createFolder(current);
     else if (!(existing instanceof TFolder)) throw new Error('A file blocks the folder needed to restore this file.');
@@ -91,10 +93,12 @@ function effectText(file: ChangedFile): string {
  * Re-reads HEAD and the file first, so a change made while the dialog was
  * open aborts instead of overwriting newer work.
  */
-export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps: DiscardDeps): Promise<void> {
+export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps: DiscardDeps, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (file.unsupported) throw new Error("Discard isn't available for this file.");
   const { app } = deps;
-  const head = await deps.headBlob(file.path);
+  const head = await deps.headBlob(file.path, signal);
+  signal?.throwIfAborted();
   if (!sameHead(snapshot.head, head)) throw new Error(STALE);
 
   if (file.status === 'M') {
@@ -103,11 +107,13 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     if (snapshot.stat) {
       if (!head) throw new Error(NO_HEAD);
       checkStat(snapshot, target);
+      signal?.throwIfAborted();
       await app.vault.modifyBinary(target, toArrayBuffer(head));
       return;
     }
     const view = openEditView(app, file.path);
     const current = view ? view.getViewData() : await app.vault.read(target);
+    signal?.throwIfAborted();
     if (snapshot.text === undefined || current !== snapshot.text) throw new Error(STALE);
     if (!head) throw new Error(NO_HEAD);
     const text = head.toString('utf8');
@@ -119,7 +125,11 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
         selection: { from },
       });
     } else {
-      await app.vault.process(target, () => text);
+      await app.vault.process(target, (latest) => {
+        signal?.throwIfAborted();
+        if (latest !== snapshot.text) throw new Error(STALE);
+        return text;
+      });
     }
     return;
   }
@@ -127,7 +137,8 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
   if (file.status === 'D') {
     if (app.vault.getFileByPath(file.path)) throw new Error(STALE);
     if (!head) throw new Error(NO_HEAD);
-    await ensureParentFolders(app, file.path);
+    await ensureParentFolders(app, file.path, signal);
+    signal?.throwIfAborted();
     if (restoresBytes(file, head)) await app.vault.createBinary(file.path, toArrayBuffer(head));
     else await app.vault.create(file.path, head.toString('utf8'));
     return;
@@ -137,6 +148,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     const target = app.vault.getFileByPath(file.path);
     if (!target) throw new Error(UNINDEXED);
     checkStat(snapshot, target);
+    signal?.throwIfAborted();
     await app.fileManager.trashFile(target);
     return;
   }
@@ -146,6 +158,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
 
 /** Modal shown before any working-tree write; cancel is the default action. */
 export class DiscardModal extends Modal {
+  private readonly abort = new AbortController();
   private snapshot?: Snapshot;
   private busy = false;
   private confirmButton?: HTMLButtonElement;
@@ -159,7 +172,7 @@ export class DiscardModal extends Modal {
     this.titleEl.setText('Discard all changes?');
     this.contentEl.empty();
     this.contentEl.addClass('unc-discard-modal');
-    this.contentEl.createDiv({ cls: 'unc-discard-target', text: fileName(this.file.path) });
+    this.contentEl.createDiv({ cls: 'unc-discard-target', text: this.file.path });
     this.contentEl.createDiv({ cls: 'unc-discard-effect', text: effectText(this.file) });
     if (this.file.staged) this.contentEl.createDiv({ cls: 'unc-discard-note', text: 'Staged changes stay staged.' });
     this.errorEl = this.contentEl.createDiv({ cls: 'unc-error-message' });
@@ -175,12 +188,26 @@ export class DiscardModal extends Modal {
     void this.prepare();
   }
 
+  onClose(): void {
+    this.abort.abort();
+    this.snapshot = undefined;
+    this.confirmButton = undefined;
+    this.errorEl = undefined;
+    this.contentEl.empty();
+    this.deps.onClose?.();
+  }
+
   private async prepare(): Promise<void> {
+    const { signal } = this.abort;
     try {
-      const head = await this.deps.headBlob(this.file.path);
-      this.snapshot = await capture(this.deps.app, this.file, head);
+      const head = await this.deps.headBlob(this.file.path, signal);
+      if (signal.aborted) return;
+      const snapshot = await capture(this.deps.app, this.file, head);
+      if (signal.aborted) return;
+      this.snapshot = snapshot;
       if (this.confirmButton) this.confirmButton.disabled = false;
     } catch (error) {
+      if (this.abort.signal.aborted) return;
       this.showError(error);
     }
   }
@@ -194,11 +221,13 @@ export class DiscardModal extends Modal {
     this.busy = true;
     if (this.confirmButton) this.confirmButton.disabled = true;
     try {
-      await performDiscard(this.file, this.snapshot, this.deps);
+      await performDiscard(this.file, this.snapshot, this.deps, this.abort.signal);
+      if (this.abort.signal.aborted) return;
       this.close();
       new Notice(`Discarded changes in ${fileName(this.file.path)}`);
       this.deps.refresh();
     } catch (error) {
+      if (this.abort.signal.aborted) return;
       this.showError(error);
       this.busy = false;
       if (this.confirmButton) this.confirmButton.disabled = false;

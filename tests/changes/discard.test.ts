@@ -344,3 +344,51 @@ describe('discard modal', () => {
     expect(modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!.disabled).toBe(true);
   });
 });
+
+describe('cancelled discards', () => {
+  it.each(['preparing', 'confirming'])('does not write after close while %s', async (stage) => {
+    const vault = new FakeVault();
+    vault.add('work/note.md', 'work');
+    const head = Buffer.from('base');
+    const app = makeApp(vault);
+    const refresh = vi.fn();
+    let resolve!: (data: Buffer) => void;
+    let requested: AbortSignal | undefined;
+    const delayed = new Promise<Buffer>((done) => { resolve = done; });
+    let slow = stage === 'preparing';
+    modal = new DiscardModal(app, changed('work/note.md', 'M'), {
+      app, refresh, headBlob: async (_path, signal) => { requested = signal; return slow ? delayed : head; },
+    });
+    modal.open();
+    expect(modal.contentEl.querySelector('.unc-discard-target')?.textContent).toBe('work/note.md');
+    const confirm = modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!;
+    await flush();
+    if (stage === 'confirming') {
+      slow = true;
+      confirm.click();
+    }
+    modal.contentEl.querySelector<HTMLButtonElement>('button')!.click();
+    expect(requested?.aborted).toBe(true);
+    resolve(head);
+    await flush();
+    expect(modal.contentEl.childElementCount).toBe(0);
+    expect(confirm.disabled).toBe(true);
+    expect(vault.files.get('work/note.md')!.data.toString()).toBe('work');
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('checks cancellation inside the atomic vault callback', async () => {
+    const vault = new FakeVault();
+    vault.add('note.md', 'work');
+    const abort = new AbortController();
+    const process = vault.process.bind(vault);
+    vault.process = (file, callback) => {
+      abort.abort();
+      return process(file, callback);
+    };
+    const head = Buffer.from('base');
+    await expect(performDiscard(changed('note.md', 'M'), { head, text: 'work' },
+      deps(makeApp(vault), head), abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vault.files.get('note.md')!.data.toString()).toBe('work');
+  });
+});

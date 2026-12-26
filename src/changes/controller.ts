@@ -7,7 +7,7 @@ import type { ChangeSet, ChangedFile, ChangesErrorKind, ChangesSettings, Changes
 
 export interface ChangesReader {
   readChangeSet(settings: ChangesSettings, isExcluded: (path: string) => boolean): Promise<ChangeSet>;
-  readHeadBlob(path: string): Promise<Buffer | null>;
+  readHeadBlob(path: string, signal?: AbortSignal): Promise<Buffer | null>;
   dispose(): void;
 }
 
@@ -156,8 +156,8 @@ export class ChangesController extends Component {
     return adjacentFile(this.files(), this.activePath(), direction);
   }
 
-  headBlob(path: string): Promise<Buffer | null> {
-    return this.reader.readHeadBlob(path);
+  headBlob(path: string, signal?: AbortSignal): Promise<Buffer | null> {
+    return this.reader.readHeadBlob(path, signal);
   }
 
   /** Whether the discard flow can act on this file through the Vault API. */

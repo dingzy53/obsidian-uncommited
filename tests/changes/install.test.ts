@@ -138,3 +138,21 @@ describe('installChanges wiring', () => {
     expect(status.classList.contains('unc-status-hidden')).toBe(true);
   });
 });
+
+it('closes the active discard dialog on plugin unload', () => {
+  const { plugin, commands, cleanups } = makePlugin();
+  const controller = installChanges(plugin as unknown as Plugin, {
+    openDiff: vi.fn(async () => {}), vaultRoot: '/vault',
+    settings: () => plugin.settings, changesSettings: () => plugin.changesSettings,
+    saveChangesSettings: plugin.saveChangesSettings, saveCollapsedFolders: plugin.saveCollapsedFolders,
+  });
+  vi.spyOn(controller, 'find').mockReturnValue({ path: 'gone.md', status: 'D', added: 0, deleted: 1, binary: false });
+  vi.spyOn(controller, 'headBlob').mockResolvedValue(Buffer.from('HEAD'));
+  const discard = commands.find((command) => command.id === 'discard-current-file')!;
+  discard.checkCallback!(false);
+  discard.checkCallback!(false);
+  expect(document.querySelectorAll('.unc-discard-modal')).toHaveLength(1);
+  cleanups.forEach((cleanup) => cleanup());
+  expect(document.querySelector('.unc-discard-modal')).toBeNull();
+  controller.unload();
+});

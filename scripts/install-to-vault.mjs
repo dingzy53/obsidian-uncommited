@@ -9,7 +9,11 @@ if (!vault) {
 }
 
 const root = resolve(vault);
-const configDir = '.obsidian';
+const configDir = process.env.OBSIDIAN_CONFIG_DIR?.trim() || '.obsidian';
+if (configDir === '.' || configDir === '..' || /[/\\:]/.test(configDir)) {
+  console.error('OBSIDIAN_CONFIG_DIR must name a single folder inside the vault.');
+  process.exit(1);
+}
 const source = 'dist/uncommitted';
 const files = ['main.js', 'manifest.json', 'styles.css'];
 
@@ -23,10 +27,11 @@ try {
 let enabled = [];
 try {
   enabled = JSON.parse(await readFile(join(root, configDir, 'community-plugins.json'), 'utf8'));
-} catch {
-  enabled = [];
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
 }
-if (Array.isArray(enabled) && enabled.includes('better-md-diff')) {
+if (!Array.isArray(enabled)) throw new Error('Expected an array of enabled plugin ids.');
+if (enabled.includes('better-md-diff')) {
   console.error('Better MD Diff is enabled in this vault. Uncommitted uses the same internal view type,');
   console.error('so both plugins cannot run together. Disable Better MD Diff in Settings → Community plugins,');
   console.error('then run this command again.');

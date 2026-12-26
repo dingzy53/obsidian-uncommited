@@ -370,9 +370,19 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     const status = reader();
     try {
       await useFilter('fail');
-      await expect(status.readHeadBlob('image.fake')).rejects.toThrow("This file's committed content isn't available locally. Use Git in a terminal for this file.");
+      await expect(status.readHeadBlob('image.fake')).rejects.toThrow(/filter .*failed/i);
       await useFilter('large');
       await expect(status.readHeadBlob('image.fake')).rejects.toThrow("This file's committed content is too large to read here. Use Git in a terminal for this file.");
+    } finally { status.dispose(); }
+  });
+
+  it('keeps notes that mention the LFS format without a complete pointer', async () => {
+    const text = 'version https://git-lfs.github.com/spec/v1\nThe spec uses object identifiers.\n';
+    await note('guide.md', text);
+    await commit();
+    const status = reader();
+    try {
+      expect((await status.readHeadBlob('guide.md'))?.toString()).toBe(text);
     } finally { status.dispose(); }
   });
 

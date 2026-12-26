@@ -46,9 +46,11 @@ const LFS_LOCAL_ONLY = [
   '-c', 'lfs.file:///dev/null.standalonetransferagent=lfs-standalone-file',
 ];
 
-/** Git returns the stored pointer when Git LFS is not installed or skips the file. */
-function isLfsPointer(content: Buffer): boolean {
-  return content.length < 1024 && content.toString('latin1').startsWith('version https://git-lfs.github.com/spec/');
+/** A note quoting the spec header alone is ordinary text. */
+function lfsPointerSize(content: Buffer): number | undefined {
+  if (content.length > 1024) return undefined;
+  const match = /^version https:\/\/git-lfs\.github\.com\/spec\/v\d+\r?\n(?:ext-[^\r\n]+\r?\n)*oid sha256:[0-9a-f]{64}\r?\nsize (\d+)(?:\r?\n)?$/.exec(content.toString('latin1'));
+  return match ? Number(match[1]) : undefined;
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -252,11 +254,13 @@ export class GitStatusReader {
     } catch (error) {
       if (!(error instanceof GitStatusError)) throw error;
       if (error.kind === 'too-large') throw new GitStatusError('too-large', TOO_LARGE_TO_READ);
-      if (error.exitCode !== undefined) throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
+      if (error.exitCode !== undefined && /\bgit[- ]lfs\b|\blfs[- ]smudge\b|error downloading object/i.test(error.stderr ?? '')) {
+        throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
+      }
       throw error;
     }
     await this.verifyWorktreePath(path);
-    if (isLfsPointer(content)) throw new GitStatusError('other', NOT_LOCAL);
+    if (lfsPointerSize(content) !== undefined) throw new GitStatusError('other', NOT_LOCAL);
     return content;
   }
 }

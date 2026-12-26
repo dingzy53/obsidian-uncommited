@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { TFile } from 'obsidian';
 import { DEFAULT_SETTINGS, type DocumentLimits } from '../options';
@@ -31,6 +31,7 @@ export class GitStatusError extends Error {
   }
 }
 
+const NON_REGULAR = 'Symlinks, submodules and type changes are not supported here. Use Git in a terminal for this file.';
 const NOT_LOCAL = "This file's committed content isn't available locally. Use Git in a terminal for this file.";
 const TOO_LARGE_TO_READ = "This file's committed content is too large to read here. Use Git in a terminal for this file.";
 
@@ -204,16 +205,42 @@ export class GitStatusReader {
     }
   }
 
-  /** HEAD content of one path as Git would check it out; null when the path is new or HEAD is unborn. */
-  async readHeadBlob(path: string): Promise<Buffer | null> {
+  /** Check the current path too. A normal HEAD file can have been replaced by a link. */
+  private async verifyWorktreePath(path: string): Promise<void> {
+    const parts = path.split('/');
+    if (path.includes('\\') || /^[a-z]:/i.test(path) || parts.some((part) => !part || part === '.' || part === '..')) {
+      throw new GitStatusError('other', NON_REGULAR);
+    }
+    let current = this.vaultRoot;
+    for (const [index, part] of parts.entries()) {
+      current = join(current, part);
+      try {
+        const info = await lstat(current);
+        if (info.isSymbolicLink() || (index === parts.length - 1 ? !info.isFile() : !info.isDirectory())) {
+          throw new GitStatusError('other', NON_REGULAR);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; // Deleted file or missing parent
+        throw error;
+      }
+    }
+  }
+
+  private async headObject(path: string): Promise<string | null> {
+    await this.verifyWorktreePath(path);
     const head = await this.head();
     if (!head) return null;
-    // ls-tree prints nothing for a missing path, so no translated message has to be recognized.
-    const entry = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(await this.runText(['ls-tree', '--full-tree', '-z', head, '--', path]));
-    if (!entry) return null;
-    const [, mode = '', oid = ''] = entry;
-    // Git filters regular files only, never symlink targets.
-    if (!mode.startsWith('100')) return this.runBuffer(['cat-file', 'blob', oid]);
+    const output = await this.runText(['ls-tree', '--full-tree', '-z', head, '--', path]);
+    if (!output) return null;
+    const entry = /^100(?:644|755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(output);
+    if (!entry || entry[2] !== path) throw new GitStatusError('other', NON_REGULAR);
+    return entry[1]!;
+  }
+
+  /** HEAD content of one path as Git would check it out. Missing and unborn paths return null. */
+  async readHeadBlob(path: string): Promise<Buffer | null> {
+    const oid = await this.headObject(path);
+    if (!oid) return null;
     let content: Buffer;
     try {
       content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid]);
@@ -223,6 +250,7 @@ export class GitStatusReader {
       if (error.exitCode !== undefined) throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
       throw error;
     }
+    await this.verifyWorktreePath(path);
     if (isLfsPointer(content)) throw new GitStatusError('other', NOT_LOCAL);
     return content;
   }

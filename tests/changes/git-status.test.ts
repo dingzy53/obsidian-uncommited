@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -298,14 +298,43 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     } finally { status.dispose(); }
   });
 
-  it('does not filter the target of a symlink', async () => {
+  it('refuses to expose a symlink target as file content', async () => {
     await note('target', 'elsewhere.md');
     const target = (await git('hash-object', '-w', '--no-filters', 'target')).trim();
     await git('update-index', '--add', '--cacheinfo', `120000,${target},link.fake`);
     await git('commit', '-qm', 'link');
     const status = reader();
     try {
-      expect((await status.readHeadBlob('link.fake'))?.toString('utf8')).toBe('elsewhere.md');
+      await expect(status.readHeadBlob('link.fake')).rejects.toThrow('Symlinks');
+      const set = await status.readChangeSet(settings, everything);
+      expect(set.files.find((file) => file.path === 'link.fake')?.unsupported).toBe(true);
+    } finally { status.dispose(); }
+  });
+
+  it('refuses a committed submodule before attempting to read blob bytes', async () => {
+    await note('file.md', 'base');
+    await commit();
+    const oid = (await git('rev-parse', 'HEAD')).trim();
+    await git('update-index', '--add', '--cacheinfo', `160000,${oid},module`);
+    await git('commit', '-qm', 'module');
+    const status = reader();
+    try {
+      await expect(status.readHeadBlob('module')).rejects.toThrow('submodules');
+    } finally { status.dispose(); }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses worktree links in place of files or their parents', async () => {
+    await note('regular.md', 'regular');
+    await note('folder/a.md', 'nested');
+    await commit();
+    await rm(join(root, 'regular.md'));
+    await symlink('folder/a.md', join(root, 'regular.md'));
+    const status = reader();
+    try {
+      await expect(status.readHeadBlob('regular.md')).rejects.toThrow('Symlinks');
+      await symlink('folder', join(root, 'linked'));
+      await expect(status.readHeadBlob('linked/a.md')).rejects.toThrow('Symlinks');
+      expect(await readFile(join(root, 'folder/a.md'), 'utf8')).toBe('nested');
     } finally { status.dispose(); }
   });
 
@@ -314,7 +343,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     await commit();
     const status = reader();
     try {
-      await expect(status.readHeadBlob('folder')).rejects.toBeInstanceOf(GitStatusError);
+      await expect(status.readHeadBlob('folder')).rejects.toThrow('type changes');
     } finally { status.dispose(); }
   });
 

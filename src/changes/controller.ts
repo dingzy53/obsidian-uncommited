@@ -162,7 +162,7 @@ export class ChangesController extends Component {
 
   /** Whether the discard flow can act on this file through the Vault API. */
   canDiscard(file: ChangedFile): boolean {
-    if (file.status === 'R' || file.status === '!') return false;
+    if (file.unsupported || file.status === 'R' || file.status === '!') return false;
     if (file.status === 'D') return true;
     return this.host.app.vault.getFileByPath(file.path) !== null;
   }

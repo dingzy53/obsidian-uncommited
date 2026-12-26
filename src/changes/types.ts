@@ -14,6 +14,8 @@ export interface ChangedFile {
   deleted: number;
   /** True when the index already differs from HEAD for this path. */
   staged?: boolean;
+  /** A symlink, gitlink, directory or type change requires a terminal. */
+  unsupported?: boolean;
 }
 
 export interface ChangeSet {

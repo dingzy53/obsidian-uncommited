@@ -92,6 +92,7 @@ function effectText(file: ChangedFile): string {
  * open aborts instead of overwriting newer work.
  */
 export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps: DiscardDeps): Promise<void> {
+  if (file.unsupported) throw new Error("Discard isn't available for this file.");
   const { app } = deps;
   const head = await deps.headBlob(file.path);
   if (!sameHead(snapshot.head, head)) throw new Error(STALE);

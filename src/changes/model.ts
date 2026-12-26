@@ -6,6 +6,7 @@ export interface RawEntry {
   kind: RawEntryKind;
   /** Two-character `X`/`Y` status; `.` means unmodified. */
   xy: string;
+  unsupported?: boolean;
   path: string;
   /** Original path for renames. */
   oldPath?: string;
@@ -30,6 +31,12 @@ export function cleanPath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/');
 }
 
+/** The HEAD, index and worktree modes must all be absent or regular files. */
+function modeFlags(record: RegExpExecArray): { unsupported?: true } {
+  return record.slice(3, 6).some((mode) => !['000000', '100644', '100755'].includes(mode)) ||
+    record[1]!.includes('T') || record[2]!.startsWith('S') ? { unsupported: true } : {};
+}
+
 /** Parse `git status --porcelain=v2 -z --untracked-files=all` output. */
 export function parsePorcelainV2(output: string): RawEntry[] {
   const entries: RawEntry[] = [];
@@ -46,12 +53,12 @@ export function parsePorcelainV2(output: string): RawEntry[] {
     if (rename) {
       const original = tokens[index + 1];
       if (original !== undefined) index++;
-      entries.push({ kind: 'rename', xy: rename[1]!, path: cleanPath(rename[9]!), oldPath: original === undefined ? undefined : cleanPath(original) });
+      entries.push({ ...modeFlags(rename), kind: 'rename', xy: rename[1]!, path: cleanPath(rename[9]!), oldPath: original === undefined ? undefined : cleanPath(original) });
       continue;
     }
     const ordinary = ORDINARY.exec(token);
     if (ordinary) {
-      entries.push({ kind: 'ordinary', xy: ordinary[1]!, path: cleanPath(ordinary[8]!) });
+      entries.push({ ...modeFlags(ordinary), kind: 'ordinary', xy: ordinary[1]!, path: cleanPath(ordinary[8]!) });
       continue;
     }
     const unmerged = UNMERGED.exec(token);
@@ -128,6 +135,7 @@ export function toChangedFiles(
       deleted: status === 'U' ? 0 : numstat.get(entry.path)?.deleted ?? 0,
       staged: entry.kind !== 'untracked' && entry.xy[0] !== '.' && entry.xy[0] !== ' ',
     };
+    if (entry.unsupported) file.unsupported = true;
     if (status === 'R' && entry.oldPath) file.oldPath = entry.oldPath;
     files.push(file);
   }

@@ -44,6 +44,17 @@ describe('porcelain v2 parsing', () => {
     ]);
   });
 
+  it('flags unsafe worktree, index and HEAD modes including renamed symlinks', () => {
+    const parsed = parsePorcelainV2([
+      '1 .T N... 100644 100644 120000 abc def link\0',
+      '1 M. S.M. 160000 160000 160000 abc def submodule\0',
+      '2 R. N... 120000 120000 120000 abc def R100 new\0old\0',
+      '1 .D N... 100755 100755 000000 abc def regular\0',
+    ].join(''));
+    const files = toChangedFiles(parsed, new Map(), new Map(), () => false, true);
+    expect(files.filter((file) => file.unsupported).map((file) => file.path)).toEqual(['link', 'new', 'submodule']);
+  });
+
   it('ignores branch headers and empty records', () => {
     expect(parsePorcelainV2('\0# branch.head main\0')).toEqual([]);
   });

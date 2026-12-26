@@ -219,6 +219,16 @@ describe('change set reads', () => {
     } finally { status.dispose(); }
   });
 
+  it('reads the size of a binary file larger than the checkout limit', async () => {
+    await note('movie.mp4', Buffer.alloc(33 * 1024 * 1024));
+    await commit();
+    const status = reader();
+    try {
+      expect(await status.readHeadSize('movie.mp4')).toBe(33 * 1024 * 1024);
+      expect(await status.readHeadSize('missing.mp4')).toBeNull();
+    } finally { status.dispose(); }
+  });
+
   it('returns no HEAD blob when the repository has no commits yet', async () => {
     await note('staged.md', 'new\n');
     await git('add', 'staged.md');
@@ -391,6 +401,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     await commit();
     const status = reader();
     try {
+      expect(await status.readHeadSize('image.png')).toBe(5000);
       await expect(status.readHeadBlob('image.png')).rejects.toThrow("This file's committed content isn't available locally. Use Git in a terminal for this file.");
     } finally { status.dispose(); }
   });

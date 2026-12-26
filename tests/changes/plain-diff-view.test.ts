@@ -18,16 +18,19 @@ function readySet(files: ChangedFile[]): ChangeSet {
 
 function makeView(file: ChangedFile, options: {
   head?: Buffer | null;
+  headSize?: number;
   content?: string;
   size?: number;
   missing?: boolean;
   state?: ChangesState;
 } = {}) {
   const state: ChangesState = options.state ?? { status: 'ready', set: readySet([file]) };
+  const headBlob = vi.fn(async () => options.head ?? null);
+  const headSize = vi.fn(async () => options.headSize ?? options.head?.length ?? null);
   const controller = {
     getState: () => state,
     subscribe: () => () => {},
-    headBlob: async () => options.head ?? null,
+    headBlob, headSize,
   } as unknown as ChangesController;
   const target = options.missing ? null : { path: file.path, stat: { size: options.size ?? Buffer.byteLength(options.content ?? '') } };
   const app = {
@@ -36,7 +39,7 @@ function makeView(file: ChangedFile, options: {
   const settings = { ...DEFAULT_SETTINGS };
   const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings });
   document.body.append(view.contentEl);
-  return { view, settings };
+  return { view, settings, headBlob, headSize };
 }
 
 let view: PlainDiffView | undefined;
@@ -69,6 +72,28 @@ describe('plain diff view', () => {
     await view.setPath('gone.md');
     expect(view.contentEl.querySelectorAll('.unc-diff-deleted')).toHaveLength(2);
     expect(view.contentEl.querySelectorAll('.unc-diff-added')).toHaveLength(0);
+  });
+
+  it('uses the original HEAD path for a renamed file', async () => {
+    const setup = makeView(changed('a.txt', 'R', { oldPath: 'folder/b.txt' }), {
+      head: Buffer.from('same\nbefore'), content: 'same\nafter',
+    });
+    view = setup.view;
+    await view.setPath('a.txt');
+    expect(setup.headBlob).toHaveBeenCalledWith('folder/b.txt');
+    expect(view.contentEl.querySelector('.unc-plain-folder')?.textContent).toBe('folder/b.txt → a.txt');
+    expect(view.contentEl.querySelectorAll('.unc-diff-deleted')).toHaveLength(1);
+  });
+
+  it('never checks out the binary payload just to compare sizes', async () => {
+    const setup = makeView(changed('new.pdf', 'R', { oldPath: 'old.pdf' }), {
+      headSize: 40 * 1024 * 1024, size: 50 * 1024 * 1024,
+    });
+    view = setup.view;
+    await view.setPath('new.pdf');
+    expect(setup.headBlob).not.toHaveBeenCalled();
+    expect(setup.headSize).toHaveBeenCalledWith('old.pdf');
+    expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('HEAD 40.0 MiB → current 50.0 MiB');
   });
 
   it('reports binary files with both sizes', async () => {

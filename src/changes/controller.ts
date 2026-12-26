@@ -7,6 +7,7 @@ import type { ChangeSet, ChangedFile, ChangesErrorKind, ChangesSettings, Changes
 
 export interface ChangesReader {
   readChangeSet(settings: ChangesSettings, isExcluded: (path: string) => boolean): Promise<ChangeSet>;
+  readHeadSize(path: string): Promise<number | null>;
   readHeadBlob(path: string, signal?: AbortSignal): Promise<Buffer | null>;
   dispose(): void;
 }
@@ -154,6 +155,10 @@ export class ChangesController extends Component {
 
   adjacent(direction: -1 | 1): ChangedFile | undefined {
     return adjacentFile(this.files(), this.activePath(), direction);
+  }
+
+  headSize(path: string): Promise<number | null> {
+    return this.reader.readHeadSize(path);
   }
 
   headBlob(path: string, signal?: AbortSignal): Promise<Buffer | null> {

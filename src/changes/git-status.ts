@@ -53,6 +53,16 @@ function lfsPointerSize(content: Buffer): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+const BINARY_EXTENSIONS = new Set([
+  'pdf', 'png', 'jpg', 'jpeg', 'gif', 'avif', 'heic', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'psd',
+  'mp3', 'wav', 'm4a', 'ogg', 'flac', 'webm', 'mp4', 'mov', 'mkv', 'avi', 'zip', 'gz', '7z', 'rar',
+  'docx', 'xlsx', 'pptx', 'woff', 'woff2', 'ttf', 'otf', 'sqlite', 'db', 'epub',
+]);
+
+export function isBinaryExtension(path: string): boolean {
+  return BINARY_EXTENSIONS.has(extname(path).slice(1).toLowerCase());
+}
+
 const TEXT_EXTENSIONS = new Set([
   'md', 'markdown', 'txt', 'canvas', 'base', 'json', 'jsonc', 'css', 'js', 'mjs', 'cjs', 'jsx',
   'ts', 'tsx', 'html', 'htm', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'csv', 'tsv',
@@ -240,6 +250,17 @@ export class GitStatusReader {
     const entry = /^100(?:644|755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(output);
     if (!entry || entry[2] !== path) throw new GitStatusError('other', NON_REGULAR);
     return entry[1]!;
+  }
+
+  /** Stored bytes for regular blobs and the declared payload size for LFS pointers. */
+  async readHeadSize(path: string): Promise<number | null> {
+    const oid = await this.headObject(path);
+    if (!oid) return null;
+    const size = Number((await this.runText(['cat-file', '-s', oid], 128)).trim());
+    if (!Number.isSafeInteger(size) || size < 0) throw new GitStatusError('other', 'Invalid Git object size.');
+    if (size > 1024) return size;
+    const pointer = await this.runBuffer(['cat-file', 'blob', oid]);
+    return lfsPointerSize(pointer) ?? size;
   }
 
   /** HEAD content of one path as Git would check it out. Missing and unborn paths return null. */

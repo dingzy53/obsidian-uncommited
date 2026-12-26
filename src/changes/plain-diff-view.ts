@@ -1,6 +1,7 @@
 import { ItemView, type App, type ViewStateResult, type WorkspaceLeaf } from 'obsidian';
 import { computeDiff } from '../diff';
 import type { DiffSettings } from '../options';
+import { isBinaryExtension } from './git-status';
 import type { ChangesController } from './controller';
 import type { ChangedFile, ChangeStatus } from './types';
 
@@ -95,7 +96,7 @@ export class PlainDiffView extends ItemView {
     }
     title.createSpan({ cls: 'unc-plain-name', text: fileName(path) });
     if (file) title.createSpan({ cls: 'unc-plain-counts', text: `+${file.added} −${file.deleted}` });
-    header.createDiv({ cls: 'unc-plain-folder', text: folderName(path) });
+    header.createDiv({ cls: 'unc-plain-folder', text: file?.oldPath ? `${file.oldPath} → ${path}` : folderName(path) });
   }
 
   private render(): Promise<void> {
@@ -129,7 +130,7 @@ export class PlainDiffView extends ItemView {
       return;
     }
     try {
-      if (file.binary) await this.renderBinary(file, body, revision);
+      if (file.binary || isBinaryExtension(file.path)) await this.renderBinary(file, body, revision);
       else await this.renderText(file, body, revision);
     } catch (error) {
       if (revision !== this.revision) return;
@@ -138,14 +139,14 @@ export class PlainDiffView extends ItemView {
   }
 
   private async renderBinary(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
-    const head = await this.host.controller.headBlob(file.path);
+    const head = await this.host.controller.headSize(file.oldPath ?? file.path);
     if (revision !== this.revision) return;
     this.renderBinarySizes(file, body, head);
   }
 
-  private renderBinarySizes(file: ChangedFile, body: HTMLElement, head: Buffer | null): void {
+  private renderBinarySizes(file: ChangedFile, body: HTMLElement, head: number | null): void {
     const target = this.host.app.vault.getFileByPath(file.path);
-    const headSize = head?.length ?? 0;
+    const headSize = head ?? 0;
     const currentSize = target?.stat.size ?? 0;
     const added = file.status === 'A' || file.status === 'U' || head === null;
     const deleted = file.status === 'D';
@@ -158,11 +159,11 @@ export class PlainDiffView extends ItemView {
 
   private async renderText(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
     const limits = this.host.settings();
-    const head = await this.host.controller.headBlob(file.path);
+    const head = await this.host.controller.headBlob(file.oldPath ?? file.path);
     if (revision !== this.revision) return;
     // Git reports filtered files, such as images in Git LFS, as text.
     if (head?.includes(0)) {
-      this.renderBinarySizes(file, body, head);
+      this.renderBinarySizes(file, body, head?.length ?? null);
       return;
     }
     const target = this.host.app.vault.getFileByPath(file.path);
@@ -185,7 +186,7 @@ export class PlainDiffView extends ItemView {
       }
       if (revision !== this.revision) return;
       if (after.includes('\0')) {
-        this.renderBinarySizes(file, body, head);
+        this.renderBinarySizes(file, body, head?.length ?? null);
         return;
       }
     }

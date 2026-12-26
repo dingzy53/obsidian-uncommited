@@ -358,7 +358,7 @@ export default class BetterMdDiff extends Plugin {
 
   private restartPolling(): void {
     window.clearInterval(this.gitPollTimer);
-    if (!this.stopped) this.gitPollTimer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void this.refreshOpenFiles(false); }, this.settings.gitPollSeconds * 1000);
+    if (!this.stopped) this.gitPollTimer = window.setInterval(() => { if (activeDocument.visibilityState !== 'hidden') void this.refreshOpenFiles(false); }, this.settings.gitPollSeconds * 1000);
   }
 
   async applySettings(): Promise<void> {

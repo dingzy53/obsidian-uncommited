@@ -1,9 +1,9 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 
-const roots = ['src', 'tests', 'scripts', 'docs', '.github'];
+const roots = ['src', 'tests', 'scripts', 'docs', '.github', 'test-vault'];
 const rootFiles = [
-  'README.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE',
+  'README.md', 'AGENTS.md', 'PLAN.md', 'wdio.conf.mts', 'eslint.review.config.mjs', 'CONTRIBUTING.md', 'LICENSE',
   'manifest.json', 'package.json', 'package-lock.json', 'versions.json',
   'esbuild.config.mjs', 'eslint.config.mjs', 'vitest.config.mts', 'tsconfig.json', 'styles.css',
 ];
@@ -13,6 +13,7 @@ const chinese = /\p{Script=Han}/u;
 async function collect(directory) {
   const files = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (entry.isDirectory() && (entry.name === '.obsidian' || entry.name === '.git')) continue;
     const path = join(directory, entry.name);
     if (entry.isDirectory()) files.push(...await collect(path));
     else if (extensions.has(path.slice(path.lastIndexOf('.')))) files.push(path);

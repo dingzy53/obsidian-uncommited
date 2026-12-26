@@ -4,7 +4,7 @@ import { DEFAULT_SETTINGS, SETTING_CHOICES } from './options';
 // fork: changes list settings
 import { changesSettingGroup } from './changes/settings';
 
-type ToggleKey = 'showMarkers' | 'inlineHighlights' | 'showWhitespace' | 'followEditor' | 'followNavigation';
+type ToggleKey = 'showMarkers' | 'inlineHighlights' | 'showWhitespace' | 'ignoreTablePadding' | 'followEditor' | 'followNavigation';
 type SettingRow = { name: string; desc?: string } & ({ render: (setting: Setting) => void } | { render?: never });
 type SettingSection = { type: 'group'; heading: string; items: SettingRow[] };
 
@@ -37,6 +37,7 @@ export class DiffSettingTab extends PluginSettingTab {
         choice('contextLines', 'Context lines', 'Unchanged lines shown around each change.'),
         toggle('inlineHighlights', 'Highlight changed text'),
         toggle('showWhitespace', 'Show changed whitespace', 'Spaces as ·, tabs as →.'),
+        toggle('ignoreTablePadding', 'Ignore table padding', 'Skip column padding and divider widths in Markdown diffs.'),
       ] },
       { type: 'group', heading: 'Navigation', items: [
         toggle('followEditor', 'Follow editor selection', 'An open diff panel scrolls with the editor.'),

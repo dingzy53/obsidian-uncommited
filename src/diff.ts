@@ -1,4 +1,5 @@
 import { diffChars, diffLines, type Change } from 'diff';
+import { tableComparison } from './table-normalize';
 import type { InlineHighlights } from './inline-diff';
 import { PluginError } from './errors';
 
@@ -59,6 +60,11 @@ export function computeDiff(before: string, after: string, contextLines = 3, lim
   assertTextSize(after, limits);
   before = normalizeText(before);
   after = normalizeText(after);
+  const original = limits.ignoreTablePadding ? { before: before.split('\n'), after: after.split('\n') } : undefined;
+  if (original) {
+    before = tableComparison(original.before);
+    after = tableComparison(original.after);
+  }
   const deadline = Date.now() + timeout;
   let parts = diffLines(before, after, { timeout });
   if (!parts) throw new PluginError('Diff calculation timed out. Reduce the document or change size and try again.');
@@ -91,6 +97,9 @@ export function computeDiff(before: string, after: string, contextLines = 3, lim
         newLine: part.removed ? null : newLine++,
         noNewline: !line.endsWith('\n'),
       };
+      if (original) {
+        row.text = row.newLine === null ? original.before[row.oldLine! - 1]! : original.after[row.newLine - 1]!;
+      }
       rows.push(row);
       if (kind !== 'context') pending!.rows.push(row);
       if (part.added) { added++; pending!.added++; pending!.to++; }

@@ -175,7 +175,7 @@ export class PlainDiffView extends ItemView {
   }
 
   private async renderText(file: ChangedFile, body: HTMLElement, revision: number, signal: AbortSignal): Promise<void> {
-    const limits = this.host.settings();
+    const limits = { ...this.host.settings(), ignoreTablePadding: false };
     const head = await this.host.controller.headBlob(file.oldPath ?? file.path, signal);
     if (revision !== this.revision) return;
     // Git reports filtered files, such as images in Git LFS, as text.

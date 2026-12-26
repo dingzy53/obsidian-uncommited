@@ -41,7 +41,7 @@ describe('searchable settings with legacy support', () => {
         item.render?.(setting as unknown as HostSetting);
       }
     }
-    expect(tab.containerEl.querySelectorAll('input')).toHaveLength(8);
+    expect(tab.containerEl.querySelectorAll('input')).toHaveLength(9);
     expect(tab.containerEl.querySelectorAll('input[type=range]')).toHaveLength(0);
     const selects = Array.from(tab.containerEl.querySelectorAll('select'));
     expect(selects).toHaveLength(6);
@@ -49,6 +49,10 @@ describe('searchable settings with legacy support', () => {
     expect(toggle.checked).toBe(true);
     toggle.checked = false; toggle.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(host.settings.showMarkers).toBe(false));
+    const padding = tab.containerEl.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[3]!;
+    expect(padding.checked).toBe(false);
+    padding.checked = true; padding.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(host.settings.ignoreTablePadding).toBe(true));
     const [font, context, delay, poll, bytes, lines] = selects as [HTMLSelectElement, HTMLSelectElement, HTMLSelectElement, HTMLSelectElement, HTMLSelectElement, HTMLSelectElement];
     expect(font.value).toBe('13');
     expect(Array.from(font.options).map((option) => option.textContent)).toEqual(['10 px', '11 px', '12 px', '13 px', '14 px', '15 px', '16 px', '17 px', '18 px', '19 px', '20 px', '21 px', '22 px']);
@@ -68,7 +72,7 @@ describe('searchable settings with legacy support', () => {
     expect(Array.from(lines.options).map((option) => option.textContent)).toContain('20,000 lines');
     lines.value = '100000'; lines.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(host.settings.maxLines).toBe(100000));
-    expect(host.applySettings).toHaveBeenCalledTimes(7);
+    expect(host.applySettings).toHaveBeenCalledTimes(8);
   });
 
   it('keeps a stored value that is not one of the presets', () => {
@@ -92,7 +96,7 @@ describe('searchable settings with legacy support', () => {
     const definitions = tab.getSettingDefinitions();
     expect(definitions.map((group) => group.heading)).toEqual(['Appearance', 'Navigation', 'Advanced', 'Changes list']);
     expect(definitions.flatMap((group) => group.items.map((item) => item.name))).toEqual([
-      'Show diff markers in the editor', 'Diff font size', 'Context lines', 'Highlight changed text', 'Show changed whitespace',
+      'Show diff markers in the editor', 'Diff font size', 'Context lines', 'Highlight changed text', 'Show changed whitespace', 'Ignore table padding',
       'Follow editor selection', 'Follow panel navigation in the editor', 'Refresh delay after editing', 'Git polling interval',
       'Document size limit', 'Document line limit', 'Git executable',
       'Show untracked files', 'Exclude patterns', 'Show change count in status bar',

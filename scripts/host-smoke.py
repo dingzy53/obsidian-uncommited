@@ -437,8 +437,15 @@ try:
         assert page.evaluate("app.plugins.plugins['uncommitted'].store.get('other.md') === undefined")
         report['checks'].append('deleted temporary file leaves no stale diff')
         definitions = page.evaluate("app.setting.pluginTabs.find(t => t.plugin?.manifest?.id === 'uncommitted')?.getSettingDefinitions().flatMap(s => s.items).map(s => s.name)")
-        assert definitions and len(definitions) == 13
-        report['checks'].append('13 searchable settings registered in real host')
+        expected = {
+            'Show diff markers in the editor', 'Diff font size', 'Context lines', 'Highlight changed text',
+            'Show changed whitespace', 'Ignore table padding', 'Follow editor selection',
+            'Follow panel navigation in the editor', 'Refresh delay after editing', 'Git polling interval',
+            'Document size limit', 'Document line limit', 'Git executable', 'Show untracked files',
+            'Exclude patterns', 'Show change count in status bar',
+        }
+        assert definitions and set(definitions) == expected and len(definitions) == len(expected), definitions
+        report['checks'].append(f'{len(definitions)} unique searchable settings registered in real host')
         for source in [True, False]:
             page.evaluate("""async ([text, source]) => {
               const leaf = app.workspace.getLeavesOfType('markdown')[0];

@@ -39,6 +39,23 @@ describe('exclude patterns', () => {
     expect(excluded('notes/d.md')).toBe(false);
   });
 
+  it('matches Windows paths, whole Unicode characters and optional folder prefixes', () => {
+    const excluded = compileExcludes(['folder\\sub\\', 'a/**/x?/']);
+    expect(excluded('folder/sub/file.md')).toBe(true);
+    expect(excluded('a/x🎉/nested.md')).toBe(true);
+    expect(excluded('a/one/two/xa')).toBe(true);
+    expect(excluded('a/one/two/x/')).toBe(false);
+    expect(excluded('a/xabc/')).toBe(false);
+  });
+
+  it('bounds the work of repeated wildcards and nested optional directories', () => {
+    const excluded = compileExcludes([`a/${'**/'.repeat(100)}b`, `${'*a'.repeat(100)}z`, 'a****b']);
+    expect(excluded(`a/${'a/'.repeat(300)}end`)).toBe(false);
+    expect(excluded(`a/${'a/'.repeat(300)}b`)).toBe(true);
+    expect(excluded('a'.repeat(300))).toBe(false);
+    expect(excluded('a/c/b')).toBe(true);
+  });
+
   it('ignores comments, blank lines and whitespace', () => {
     const excluded = compileExcludes(['  ', '# notes/', '  drafts/  ']);
     expect(excluded('anything.md')).toBe(false);
@@ -47,6 +64,6 @@ describe('exclude patterns', () => {
 
   it('compiles an empty pattern list to a no-op matcher', () => {
     expect(compileExcludes([])('a.md')).toBe(false);
-    expect(compileExcludes(['# only a comment'])(['a.md'][0]!)).toBe(false);
+    expect(compileExcludes(['# only a comment'])('a.md')).toBe(false);
   });
 });

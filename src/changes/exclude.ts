@@ -1,48 +1,49 @@
 export type ExcludeMatcher = (path: string) => boolean;
 
-const META = /[.*+?^${}()|[\]\\]/;
-
-function escapeRegExp(character: string): string {
-  return META.test(character) ? `\\${character}` : character;
+export function normalizePattern(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\*{3,}/g, '**').replace(/(?:\*\*\/){2,}/g, '**/');
 }
 
-/**
- * Compile settings patterns into one path predicate. Supported syntax is
- * deliberately small: a trailing `/` targets a folder tree, `*` stays inside
- * one path segment, `**` crosses segments, and `?` matches one character.
- * Patterns match the whole vault-relative path (no implicit prefix matching).
- */
-export function compileExcludes(patterns: readonly string[]): ExcludeMatcher {
-  const matchers: RegExp[] = [];
-  for (const value of patterns) {
-    const pattern = value.trim();
-    if (!pattern || pattern.startsWith('#')) continue;
-    const folder = pattern.endsWith('/');
-    const body = folder ? pattern.slice(0, -1) : pattern;
-    if (!body) continue;
-    let source = '';
-    for (let index = 0; index < body.length; index++) {
-      const character = body[index]!;
-      if (character === '*') {
-        if (body[index + 1] === '*') {
-          if (body[index + 2] === '/') {
-            source += '(?:.*/)?';
-            index += 2;
-          } else {
-            source += '.*';
-            index += 1;
-          }
+/** Keep the reachable path offsets after each token, without backtracking. */
+function glob(pattern: string, folder: boolean): ExcludeMatcher {
+  if (!/[*?]/.test(pattern)) return (path) => path === pattern || (folder && path.startsWith(`${pattern}/`));
+  const tokens = pattern.match(/\*\*\/?|./gsu) ?? [];
+  return (path) => {
+    const chars = Array.from(path);
+    let prev = new Uint8Array(chars.length + 1);
+    let next = new Uint8Array(chars.length + 1);
+    prev[0] = 1;
+    for (const token of tokens) {
+      const star = token === '*' || token === '**';
+      const dirs = token === '**/';
+      next[0] = star || dirs ? prev[0]! : 0;
+      let reachable = false;
+      for (let i = 0; i < chars.length; i++) {
+        const char = chars[i]!;
+        if (dirs) {
+          // Zero directories, or a prefix ending immediately after any slash.
+          reachable ||= !!prev[i];
+          next[i + 1] = prev[i + 1] || Number(reachable && char === '/');
+        } else if (star) {
+          next[i + 1] = prev[i + 1] || (token === '**' || char !== '/' ? next[i]! : 0);
         } else {
-          source += '[^/]*';
+          next[i + 1] = (token === '?' ? char !== '/' : token === char) ? prev[i]! : 0;
         }
-      } else if (character === '?') {
-        source += '[^/]';
-      } else {
-        source += escapeRegExp(character);
       }
+      [prev, next] = [next, prev];
     }
-    matchers.push(new RegExp(`^${source}${folder ? '(?:/.*)?' : ''}$`));
+    return !!prev[chars.length] || (folder && chars.some((char, i) => char === '/' && !!prev[i]));
+  };
+}
+
+/** Match whole vault-relative paths. A trailing slash includes the folder's descendants. */
+export function compileExcludes(patterns: readonly string[]): ExcludeMatcher {
+  const matchers: ExcludeMatcher[] = [];
+  for (const value of patterns) {
+    const pattern = normalizePattern(value);
+    if (!pattern || pattern.startsWith('#') || pattern === '/') continue;
+    const folder = pattern.endsWith('/');
+    matchers.push(glob(folder ? pattern.slice(0, -1) : pattern, folder));
   }
-  if (!matchers.length) return () => false;
-  return (path) => matchers.some((matcher) => matcher.test(path));
+  return (path) => matchers.some((matcher) => matcher(path));
 }

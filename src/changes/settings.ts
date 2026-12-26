@@ -1,4 +1,5 @@
 import type { Setting } from 'obsidian';
+import { normalizePattern } from './exclude';
 import type { ChangesSettings } from './types';
 
 type ChangesSettingRow = { name: string; desc?: string } & ({ render: (setting: Setting) => void } | { render?: never });
@@ -42,7 +43,7 @@ export function normalizeChangesSettings(value: unknown, defaults: ChangesSettin
   const input = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   return {
     showUntracked: typeof input.showUntracked === 'boolean' ? input.showUntracked : defaults.showUntracked,
-    excludePatterns: stringList(input.excludePatterns, defaults.excludePatterns, (entry) => entry),
+    excludePatterns: stringList(input.excludePatterns, defaults.excludePatterns, normalizePattern),
     showStatusBar: typeof input.showStatusBar === 'boolean' ? input.showStatusBar : defaults.showStatusBar,
     collapsedFolders: stringList(input.collapsedFolders, defaults.collapsedFolders,
       (entry) => entry.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')),
@@ -76,7 +77,7 @@ export function changesSettingGroup(plugin: ChangesSettingsHost): ChangesSetting
             area.setValue(plugin.changesSettings.excludePatterns.join('\n'));
             area.setPlaceholder('Folder/');
             const save = (): void => {
-              const patterns = area.getValue().split('\n').map((line) => line.trim()).filter(Boolean);
+              const patterns = area.getValue().split('\n').map(normalizePattern).filter(Boolean);
               if (patterns.join('\n') === plugin.changesSettings.excludePatterns.join('\n')) return;
               plugin.changesSettings.excludePatterns = patterns;
               void plugin.saveChangesSettings();

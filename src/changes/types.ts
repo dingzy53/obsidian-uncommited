@@ -26,7 +26,7 @@ export interface ChangeSet {
   updatedAt: number;
 }
 
-export type ChangesErrorKind = 'git-missing' | 'not-repo' | 'not-root' | 'timeout' | 'other';
+export type ChangesErrorKind = 'git-missing' | 'not-repo' | 'not-root' | 'timeout' | 'too-large' | 'other';
 
 export type ChangesState =
   | { status: 'loading' }

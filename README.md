@@ -114,6 +114,7 @@ The settings tab has four short groups:
 - **Network use:** none. The plugin makes no requests and collects no telemetry.
 - **Files outside the vault:** none. The plugin reads vault files, the vault's Git metadata, and its own `data.json`. The vault folder must be the repository root, so Git never reads above it.
 - **`child_process`:** the plugin runs the local Git executable through `execFile` with `shell: false` and a read-only command set.
+- **Git filters:** Git may run the filter programs configured for the repository, such as Git LFS or git-crypt, when the plugin lists changes, shows a plain diff, or discards a file. For Git LFS, the plugin turns off downloads when it reads committed content.
 - **`fs`:** used only to resolve real paths before reading a Git baseline.
 - **Clipboard:** the plugin never reads or writes the system clipboard. It only filters the text of a copy selection inside the diff panel.
 - **Writes:** settings and the discard action are the only writes. Discard changes the working tree and may move a file to Obsidian's trash after confirmation.
@@ -122,6 +123,8 @@ The settings tab has four short groups:
 
 - **Desktop only.** The plugin needs a local Git executable and a filesystem vault.
 - **Repository root.** A vault inside a larger repository is rejected with an explanatory message.
+- **Git LFS.** Discard and the plain diff need the committed file in the local LFS storage. If it is missing, or Git LFS is not installed, the plugin shows an error and changes nothing.
+- **Filtered Markdown.** The Markdown diff panel and per-change restore read the content stored in Git without running filters. For Markdown files under a filter such as git-crypt, use Git in a terminal.
 - **No Git writes.** Staging, commits, pulls, and pushes are left to a terminal.
 - **Not alongside Better MD Diff.** Both plugins register the same view, so enable only one.
 - **No review workflow.** Better MD Diff's accepted-baseline review modules and GitLab comparison are not wired in.

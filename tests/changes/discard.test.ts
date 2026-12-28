@@ -210,6 +210,79 @@ describe('discard freshness', () => {
   });
 });
 
+describe('discard keeps the committed bytes', () => {
+  const contents = [
+    ['NUL bytes', Buffer.from([0x89, 0x50, 0, 0x4e, 10])],
+    ['Latin-1 text', Buffer.from('caf\u00e9;1\n', 'latin1')],
+  ] as const;
+
+  async function openModal(app: App, file: ChangedFile, head: Buffer): Promise<HTMLButtonElement> {
+    modal = new DiscardModal(app, file, deps(app, head));
+    modal.open();
+    await flush();
+    return modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!;
+  }
+
+  it.each(contents)('restores a modified file with %s that Git reports as text', async (_name, head) => {
+    const vault = new FakeVault();
+    vault.add('data.csv', 'working\n');
+    const app = makeApp(vault);
+    (await openModal(app, changed('data.csv', 'M'), head)).click();
+    await flush();
+    expect(vault.files.get('data.csv')!.data).toEqual(head);
+  });
+
+  it.each(contents)('recreates a deleted file with %s that Git reports as text', async (_name, head) => {
+    const vault = new FakeVault();
+    const app = makeApp(vault);
+    (await openModal(app, changed('data/data.csv', 'D'), head)).click();
+    await flush();
+    expect(vault.files.get('data/data.csv')!.data).toEqual(head);
+  });
+
+  it('writes other bytes to the file even when the note is open', async () => {
+    const vault = new FakeVault();
+    vault.add('note.md', 'working\n');
+    const head = contents[1][1];
+    const open = openEditor(vault, 'note.md', 'working\n');
+    const app = makeApp(vault, [open.leaf]);
+    (await openModal(app, changed('note.md', 'M'), head)).click();
+    await flush();
+    expect(open.editor.transaction).not.toHaveBeenCalled();
+    expect(vault.files.get('note.md')!.data).toEqual(head);
+  });
+
+  it('keeps string writes for UTF-8 text', async () => {
+    const vault = new FakeVault();
+    vault.add('note.md', 'working\n');
+    const head = Buffer.from('\ufeffcaf\u00e9 \u{1f33b}\r\n');
+    const app = makeApp(vault);
+    const process = vi.spyOn(vault, 'process');
+    const create = vi.spyOn(vault, 'create');
+    (await openModal(app, changed('note.md', 'M'), head)).click();
+    await flush();
+    modal!.close();
+    (await openModal(app, changed('gone.md', 'D'), head)).click();
+    await flush();
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(vault.files.get('note.md')!.data).toEqual(head);
+    expect(vault.files.get('gone.md')!.data).toEqual(head);
+  });
+
+  it('aborts a byte restore when the file changed since the dialog opened', async () => {
+    const vault = new FakeVault();
+    vault.add('data.csv', 'working\n');
+    const app = makeApp(vault);
+    const discard = await openModal(app, changed('data.csv', 'M'), contents[0][1]);
+    vault.add('data.csv', 'newer!!\n');
+    discard.click();
+    await flush();
+    expect(modal!.contentEl.querySelector('.unc-error-message')?.textContent).toBe('The file changed since the dialog opened. Nothing was discarded.');
+    expect(vault.files.get('data.csv')!.data.toString()).toBe('newer!!\n');
+  });
+});
+
 describe('discard modal', () => {
   it('starts with cancel focused and discard enabled only after preparation', async () => {
     const vault = new FakeVault();

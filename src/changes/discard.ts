@@ -9,9 +9,9 @@ export interface DiscardDeps {
 
 export interface Snapshot {
   head: Buffer | null;
-  /** Text content at the moment the dialog opened (open editor buffer or disk). */
+  /** Text content at the moment the dialog opened (open editor buffer or disk). Set when HEAD is restored as text. */
   text?: string;
-  /** Size and mtime for binary files, and for files that are removed rather than rewritten. */
+  /** Size and mtime. Set when HEAD is restored as bytes, and for files that are removed rather than rewritten. */
   stat?: { size: number; mtime: number };
 }
 
@@ -26,6 +26,16 @@ function fileName(path: string): string {
 function sameHead(left: Buffer | null, right: Buffer | null): boolean {
   if (left === null || right === null) return left === right;
   return left.equals(right);
+}
+
+/** True when the content can be written as a string without changing a byte. */
+function isPlainText(buffer: Buffer): boolean {
+  return !buffer.includes(0) && Buffer.from(buffer.toString('utf8'), 'utf8').equals(buffer);
+}
+
+/** Git's binary flag describes the stored content, which a filter such as Git LFS replaces with text. */
+function restoresBytes(file: ChangedFile, head: Buffer | null): boolean {
+  return file.binary || (head !== null && !isPlainText(head));
 }
 
 function toArrayBuffer(buffer: Buffer): ArrayBuffer {
@@ -64,7 +74,7 @@ async function capture(app: App, file: ChangedFile, head: Buffer | null): Promis
   }
   const target = app.vault.getFileByPath(file.path);
   if (!target) throw new Error(UNINDEXED);
-  if (file.binary) return { head, stat: { size: target.stat.size, mtime: target.stat.mtime } };
+  if (restoresBytes(file, head)) return { head, stat: { size: target.stat.size, mtime: target.stat.mtime } };
   if (file.status === 'A' || file.status === 'U') return { head, stat: { size: target.stat.size, mtime: target.stat.mtime } };
   const view = openEditView(app, file.path);
   return { head, text: view ? view.getViewData() : await app.vault.read(target) };
@@ -89,7 +99,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
   if (file.status === 'M') {
     const target = app.vault.getFileByPath(file.path);
     if (!target) throw new Error(STALE);
-    if (file.binary) {
+    if (snapshot.stat) {
       if (!head) throw new Error(NO_HEAD);
       checkStat(snapshot, target);
       await app.vault.modifyBinary(target, toArrayBuffer(head));
@@ -117,7 +127,7 @@ export async function performDiscard(file: ChangedFile, snapshot: Snapshot, deps
     if (app.vault.getFileByPath(file.path)) throw new Error(STALE);
     if (!head) throw new Error(NO_HEAD);
     await ensureParentFolders(app, file.path);
-    if (file.binary) await app.vault.createBinary(file.path, toArrayBuffer(head));
+    if (restoresBytes(file, head)) await app.vault.createBinary(file.path, toArrayBuffer(head));
     else await app.vault.create(file.path, head.toString('utf8'));
     return;
   }

@@ -31,6 +31,23 @@ export class GitStatusError extends Error {
   }
 }
 
+const NOT_LOCAL = "This file's committed content isn't available locally. Use Git in a terminal for this file.";
+const TOO_LARGE_TO_READ = "This file's committed content is too large to read here. Use Git in a terminal for this file.";
+
+/**
+ * A Git LFS smudge downloads a missing object. An unusable server address and
+ * the built-in file transfer keep it local; objects already stored still work.
+ */
+const LFS_LOCAL_ONLY = [
+  '-c', 'lfs.url=file:///dev/null',
+  '-c', 'lfs.file:///dev/null.standalonetransferagent=lfs-standalone-file',
+];
+
+/** Git returns the stored pointer when Git LFS is not installed or skips the file. */
+function isLfsPointer(content: Buffer): boolean {
+  return content.length < 1024 && content.toString('latin1').startsWith('version https://git-lfs.github.com/spec/');
+}
+
 const TEXT_EXTENSIONS = new Set([
   'md', 'markdown', 'txt', 'canvas', 'base', 'json', 'jsonc', 'css', 'js', 'mjs', 'cjs', 'jsx',
   'ts', 'tsx', 'html', 'htm', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'csv', 'tsv',
@@ -96,7 +113,7 @@ export class GitStatusReader {
     }
     if (failure.code === 'ENOENT') return new GitStatusError('git-missing', 'Git was not found. Set the Git executable in settings.');
     if (failure.killed) return new GitStatusError('timeout', 'Git took too long to respond. Check the repository and try again.');
-    if (failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return new GitStatusError('other', 'Git output was too large to list changes.');
+    if (failure.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return new GitStatusError('too-large', 'Git output was too large to list changes.');
     const exitCode = typeof failure.code === 'number' ? failure.code : undefined;
     const detail = stderr.slice(0, 500);
     return new GitStatusError('other', detail ? `Git failed: ${detail}` : 'Git failed. Refresh to try again.', exitCode, stderr);
@@ -187,16 +204,27 @@ export class GitStatusReader {
     }
   }
 
-  /** HEAD content of one path; null when the path is new or HEAD is unborn. */
+  /** HEAD content of one path as Git would check it out; null when the path is new or HEAD is unborn. */
   async readHeadBlob(path: string): Promise<Buffer | null> {
-    if (!(await this.head())) return null;
+    const head = await this.head();
+    if (!head) return null;
+    // ls-tree prints nothing for a missing path, so no translated message has to be recognized.
+    const entry = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(await this.runText(['ls-tree', '--full-tree', '-z', head, '--', path]));
+    if (!entry) return null;
+    const [, mode = '', oid = ''] = entry;
+    // Git filters regular files only, never symlink targets.
+    if (!mode.startsWith('100')) return this.runBuffer(['cat-file', 'blob', oid]);
+    let content: Buffer;
     try {
-      return await this.runBuffer(['cat-file', 'blob', `HEAD:${path}`]);
+      content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid]);
     } catch (error) {
-      if (error instanceof GitStatusError && error.exitCode !== undefined
-        && /does not exist|not a valid object name|bad revision|exists on disk, but not in/i.test(error.stderr ?? '')) return null;
+      if (!(error instanceof GitStatusError)) throw error;
+      if (error.kind === 'too-large') throw new GitStatusError('too-large', TOO_LARGE_TO_READ);
+      if (error.exitCode !== undefined) throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
       throw error;
     }
+    if (isLfsPointer(content)) throw new GitStatusError('other', NOT_LOCAL);
+    return content;
   }
 }
 

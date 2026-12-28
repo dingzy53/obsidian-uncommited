@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceLeaf } from 'obsidian';
+import { computeDiff, type DocumentDiff } from '../src/diff';
+import type { DiffComputation } from '../src/background-diff';
 import { DiffPanel } from '../src/panel';
 import { DiffStore } from '../src/store';
 import { DEFAULT_SETTINGS } from '../src/options';
@@ -16,8 +18,8 @@ let store: DiffStore;
 afterEach(() => { panel?.unload(); store?.dispose(); document.getSelection()?.removeAllRanges(); document.body.replaceChildren(); });
 const before = Array.from({ length: 24 }, (_, i) => `line ${i}\n`).join('');
 const current = before.replace('line 1\n', 'first change\n').replace('line 20\n', 'last change\n');
-async function setup(refresh = async () => {}) {
-  store = new DiffStore(async () => ({ content: before, head: 'abc', isNew: false }));
+async function setup(refresh = async () => {}, calculate?: DiffComputation) {
+  store = new DiffStore(async () => ({ content: before, head: 'abc', isNew: false }), 3, DEFAULT_SETTINGS, calculate);
   await store.refresh('note.md', current);
   const settings = { ...DEFAULT_SETTINGS };
   const navigate = vi.fn(), revert = vi.fn();
@@ -28,6 +30,29 @@ async function setup(refresh = async () => {}) {
 }
 
 describe('diff panel integration', () => {
+  it('keeps the visible snapshot and scroll position but disables actions during background computation', async () => {
+    let resolve!: (diff: DocumentDiff) => void;
+    const pending = new Promise<DocumentDiff>(done => { resolve = done; });
+    const calculate: DiffComputation = (old, text, context) => text === current ? computeDiff(old, text, context) : pending;
+    const { navigate, revert } = await setup(undefined, calculate);
+    const body = document.querySelector<HTMLElement>('.bmd-diff-body')!;
+    const row = document.querySelector('.bmd-row-text');
+    body.scrollTop = 100;
+    const text = current + 'added\n';
+    const refresh = store.refresh('note.md', text);
+    expect(store.get('note.md')?.status).toBe('pending');
+    expect(document.querySelector('.bmd-row-text')).toBe(row);
+    expect(body.scrollTop).toBe(100);
+    expect(document.querySelector('.bmd-feedback')?.textContent).toContain('Calculating');
+    for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>('.bmd-revert, .bmd-change-title, .bmd-region-jump, .bmd-next'))) expect(button.disabled).toBe(true);
+    expect(panel.move(1)).toBe(false);
+    expect(navigate).not.toHaveBeenCalled(); expect(revert).not.toHaveBeenCalled();
+    resolve(computeDiff(before, text)); await refresh;
+    expect(document.querySelector('.bmd-feedback')?.textContent).toBe('');
+    expect(document.querySelector<HTMLButtonElement>('.bmd-revert')?.disabled).toBe(false);
+    expect(body.scrollTop).toBe(100);
+  });
+
   it('counts three independent changes across two reading groups without merging navigation or restoration', async () => {
     const { navigate, revert } = await setup();
     const text = current.replace('line 3\n', 'nearby change\n');

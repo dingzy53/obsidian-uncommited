@@ -15,6 +15,7 @@ describe('status badges', () => {
     [{ kind: 'ordinary', xy: '.D', path: 'a.md' }, 'D'],
     [{ kind: 'ordinary', xy: 'D.', path: 'a.md' }, 'D'],
     [{ kind: 'ordinary', xy: 'MD', path: 'a.md' }, 'D'],
+    [{ kind: 'rename', xy: 'RD', path: 'new.md', oldPath: 'old.md' }, 'D'],
     [{ kind: 'rename', xy: 'R.', path: 'new.md', oldPath: 'old.md' }, 'R'],
     [{ kind: 'rename', xy: 'RM', path: 'new.md', oldPath: 'old.md' }, 'R'],
     [{ kind: 'rename', xy: 'C.', path: 'copy.md', oldPath: 'old.md' }, 'A'],
@@ -44,12 +45,29 @@ describe('porcelain v2 parsing', () => {
     ]);
   });
 
+  it('flags unsafe worktree, index and HEAD modes including renamed symlinks', () => {
+    const parsed = parsePorcelainV2([
+      '1 .T N... 100644 100644 120000 abc def link\0',
+      '1 M. S.M. 160000 160000 160000 abc def submodule\0',
+      '2 R. N... 120000 120000 120000 abc def R100 new\0old\0',
+      '1 .D N... 100755 100755 000000 abc def regular\0',
+    ].join(''));
+    const files = toChangedFiles(parsed, new Map(), new Map(), () => false, true);
+    expect(files.filter((file) => file.unsupported).map((file) => file.path)).toEqual(['link', 'new', 'submodule']);
+  });
+
   it('ignores branch headers and empty records', () => {
     expect(parsePorcelainV2('\0# branch.head main\0')).toEqual([]);
   });
 });
 
 describe('numstat parsing', () => {
+  it('reads rename statistics keyed by destination and keeps the following record', () => {
+    const stats = parseNumstat('2\t3\t\0prior name.md\0new\tname.md\0' + '4\t0\tother.md\0');
+    expect(stats.get('new\tname.md')).toEqual({ added: 2, deleted: 3, binary: false });
+    expect(stats.get('other.md')?.added).toBe(4);
+  });
+
   it('reads text and binary records, including paths with spaces and tabs', () => {
     const output = '3\t1\tnotes/a b.md\0-\t-\timage.png\0';
     expect(parseNumstat(output)).toEqual(new Map<string, NumstatEntry>([

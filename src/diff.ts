@@ -1,4 +1,6 @@
 import { diffChars, diffLines, type Change } from 'diff';
+import { tableComparison } from './table-normalize';
+import type { InlineHighlights } from './inline-diff';
 import { PluginError } from './errors';
 
 import { DEFAULT_SETTINGS, type DocumentLimits } from './options';
@@ -30,6 +32,7 @@ export interface DiffHunk {
 }
 
 export interface DocumentDiff {
+  highlights?: InlineHighlights;
   changes: LineChange[];
   hunks: DiffHunk[];
   added: number;
@@ -45,19 +48,25 @@ export function assertTextSize(text: string, limits: DocumentLimits = DEFAULT_SE
   let lines = 1;
   // Count without allocating an array containing every line of a large document.
   for (let i = 0; i < text.length && lines <= limits.maxLines; i++) if (text.charCodeAt(i) === 10) lines++;
-  if (Buffer.byteLength(text, 'utf8') > limits.maxFileMiB * 1024 * 1024 || lines > limits.maxLines) {
+  const bytes = typeof Buffer === 'undefined' ? new TextEncoder().encode(text).length : Buffer.byteLength(text, 'utf8');
+  if (bytes > limits.maxFileMiB * 1024 * 1024 || lines > limits.maxLines) {
     throw new PluginError('Document too large: the current limits are {size} MiB and {lines} lines. Adjust them in plugin settings.', { size: limits.maxFileMiB, lines: limits.maxLines });
   }
   if (text.includes('\0')) throw new PluginError('This file contains binary content and cannot be compared as Markdown.');
 }
 
-export function computeDiff(before: string, after: string, contextLines = 3, limits: DocumentLimits = DEFAULT_SETTINGS): DocumentDiff {
+export function computeDiff(before: string, after: string, contextLines = 3, limits: DocumentLimits = DEFAULT_SETTINGS, timeout = 200): DocumentDiff {
   assertTextSize(before, limits);
   assertTextSize(after, limits);
   before = normalizeText(before);
   after = normalizeText(after);
-  const deadline = Date.now() + 200;
-  let parts = diffLines(before, after, { timeout: 200 });
+  const original = limits.ignoreTablePadding ? { before: before.split('\n'), after: after.split('\n') } : undefined;
+  if (original) {
+    before = tableComparison(original.before);
+    after = tableComparison(original.after);
+  }
+  const deadline = Date.now() + timeout;
+  let parts = diffLines(before, after, { timeout });
   if (!parts) throw new PluginError('Diff calculation timed out. Reduce the document or change size and try again.');
   parts = alignBlankLines(parts, deadline);
 
@@ -88,6 +97,9 @@ export function computeDiff(before: string, after: string, contextLines = 3, lim
         newLine: part.removed ? null : newLine++,
         noNewline: !line.endsWith('\n'),
       };
+      if (original) {
+        row.text = row.newLine === null ? original.before[row.oldLine! - 1]! : original.after[row.newLine - 1]!;
+      }
       rows.push(row);
       if (kind !== 'context') pending!.rows.push(row);
       if (part.added) { added++; pending!.added++; pending!.to++; }

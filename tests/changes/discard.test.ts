@@ -17,6 +17,12 @@ class FakeVault {
   folders = new Set<string>();
   trashed: string[] = [];
   private clock = 10;
+  adapter = {
+    stat: async (path: string) => {
+      const item = this.files.get(path);
+      return item ? { type: 'file', size: item.data.length, mtime: item.mtime } : null;
+    },
+  };
 
   add(path: string, content: string | Buffer): void {
     this.files.set(path, { data: Buffer.from(content), mtime: ++this.clock });
@@ -101,7 +107,7 @@ function openEditor(vault: FakeVault, path: string, content: string, mode: 'sour
 }
 
 async function flush(): Promise<void> {
-  for (let index = 0; index < 10; index++) await Promise.resolve();
+  for (let index = 0; index < 20; index++) await Promise.resolve();
 }
 
 let modal: DiscardModal | undefined;
@@ -162,7 +168,7 @@ describe('discard effects', () => {
   it.each(['U', 'A'] as const)('moves %s files to trash', async (status) => {
     const vault = new FakeVault();
     vault.add('new.md', 'new\n');
-    const head = status === 'A' ? null : null;
+    const head = null;
     const app = makeApp(vault);
     await performDiscard(changed('new.md', status), { head, stat: vault.statOf('new.md') }, deps(app, head));
     expect(vault.trashed).toEqual(['new.md']);
@@ -343,4 +349,104 @@ describe('discard modal', () => {
     expect(modal.contentEl.querySelector('.unc-error-message')?.textContent).toBe('This file is not indexed by Obsidian. Use Git in a terminal for this file.');
     expect(modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!.disabled).toBe(true);
   });
+});
+
+describe('cancelled discards', () => {
+  it.each(['preparing', 'confirming'])('does not write after close while %s', async (stage) => {
+    const vault = new FakeVault();
+    vault.add('work/note.md', 'work');
+    const head = Buffer.from('base');
+    const app = makeApp(vault);
+    const refresh = vi.fn();
+    let resolve!: (data: Buffer) => void;
+    let requested: AbortSignal | undefined;
+    const delayed = new Promise<Buffer>((done) => { resolve = done; });
+    let slow = stage === 'preparing';
+    modal = new DiscardModal(app, changed('work/note.md', 'M'), {
+      app, refresh, headBlob: async (_path, signal) => { requested = signal; return slow ? delayed : head; },
+    });
+    modal.open();
+    expect(modal.contentEl.querySelector('.unc-discard-target')?.textContent).toBe('work/note.md');
+    const confirm = modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!;
+    await flush();
+    if (stage === 'confirming') {
+      slow = true;
+      confirm.click();
+    }
+    modal.contentEl.querySelector<HTMLButtonElement>('button')!.click();
+    expect(requested?.aborted).toBe(true);
+    resolve(head);
+    await flush();
+    expect(modal.contentEl.childElementCount).toBe(0);
+    expect(confirm.disabled).toBe(true);
+    expect(vault.files.get('work/note.md')!.data.toString()).toBe('work');
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('checks cancellation inside the atomic vault callback', async () => {
+    const vault = new FakeVault();
+    vault.add('note.md', 'work');
+    const abort = new AbortController();
+    const process = vault.process.bind(vault);
+    vault.process = (file, callback) => {
+      abort.abort();
+      return process(file, callback);
+    };
+    const head = Buffer.from('base');
+    await expect(performDiscard(changed('note.md', 'M'), { head, text: 'work' },
+      deps(makeApp(vault), head), abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vault.files.get('note.md')!.data.toString()).toBe('work');
+  });
+});
+
+it('keeps discard disabled for a deletion with no committed version', async () => {
+  const app = makeApp(new FakeVault());
+  modal = new DiscardModal(app, changed('missing.md', 'D'), deps(app, null));
+  modal.open();
+  await flush();
+  expect(modal.contentEl.querySelector('.unc-error-message')?.textContent).toContain('no committed version');
+  expect(modal.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!.disabled).toBe(true);
+});
+
+it('checks fresh disk metadata even while the vault index is stale', async () => {
+  const vault = new FakeVault();
+  vault.add('image.bin', 'aaa');
+  const stale = vault.getFileByPath('image.bin')!;
+  const head = Buffer.from([0, 1]);
+  vi.spyOn(vault, 'getFileByPath').mockReturnValue(stale);
+  vault.add('image.bin', 'bbb');
+  await expect(performDiscard(changed('image.bin', 'M'), { head, stat: stale.stat }, deps(makeApp(vault), head)))
+    .rejects.toThrow('file changed');
+  expect(vault.files.get('image.bin')!.data.toString()).toBe('bbb');
+});
+
+it('rejects an editor that diverges from the view while the dialog is open', async () => {
+  const vault = new FakeVault();
+  vault.add('note.md', 'working');
+  const head = Buffer.from('original');
+  const open = openEditor(vault, 'note.md', 'working');
+  const app = makeApp(vault, [open.leaf]);
+  open.editor.getValue = () => 'working and more';
+  await expect(performDiscard(changed('note.md', 'M'), { head, text: 'working' }, deps(app, head)))
+    .rejects.toThrow('not synchronized');
+  expect(open.editor.transaction).not.toHaveBeenCalled();
+});
+
+it.each(['M', 'U'] as const)('protects unsaved notes against %s byte writes or trash', async (status) => {
+  const vault = new FakeVault();
+  vault.add('note.md', 'saved');
+  const head = status === 'M' ? Buffer.from([0, 1]) : null;
+  const open = openEditor(vault, 'note.md', 'unsaved');
+  const app = makeApp(vault, [open.leaf]);
+  await expect(performDiscard(changed('note.md', status), { head, stat: vault.statOf('note.md') }, deps(app, head)))
+    .rejects.toThrow('Save the open note');
+  expect(vault.files.get('note.md')!.data.toString()).toBe('saved');
+});
+
+it('refuses deleted hidden paths before creating folders', async () => {
+  const vault = new FakeVault();
+  const head = Buffer.from('base');
+  await expect(performDiscard(changed('.github/workflow.yml', 'D'), { head }, deps(makeApp(vault), head)))
+    .rejects.toThrow('not indexed');
+  expect(vault.folders.size).toBe(0);
 });

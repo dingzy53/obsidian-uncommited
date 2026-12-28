@@ -1,4 +1,4 @@
-import { MarkdownView, type App, type TFile } from 'obsidian';
+import { MarkdownView, type App, type TFile, type WorkspaceLeaf } from 'obsidian';
 import type { ChangedFile } from './types';
 
 /** Extensions Obsidian can display in a normal tab. */
@@ -18,11 +18,15 @@ function extension(path: string): string {
   return dot < 0 ? '' : path.slice(dot + 1).toLowerCase();
 }
 
+export function matchesMarkdown(leaf: WorkspaceLeaf, path: string): boolean {
+  if (leaf.view instanceof MarkdownView) return leaf.view.file?.path === path;
+  return leaf.isDeferred && leaf.getViewState().state?.file === path;
+}
+
 async function revealOrOpenMarkdown(app: App, file: TFile, focus: boolean): Promise<void> {
-  const existing = app.workspace.getLeavesOfType('markdown').find((leaf) =>
-    leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path);
+  const existing = app.workspace.getLeavesOfType('markdown').find((leaf) => matchesMarkdown(leaf, file.path));
   if (existing) {
-    await app.workspace.revealLeaf(existing);
+    if (focus || existing.isDeferred || !existing.view.containerEl.isShown()) await app.workspace.revealLeaf(existing);
     return;
   }
   await app.workspace.getLeaf(false).openFile(file, { active: focus });

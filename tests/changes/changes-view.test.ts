@@ -179,6 +179,35 @@ describe('changes view', () => {
     expect(menu.items[3]).toMatchObject({ isLabel: true, title: 'Resolve the conflict first.' });
   });
 
+  it('uses the event window for navigation, menu placement and clipboard access in a pop-out', async () => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const doc = frame.contentDocument!;
+    installObsidianDom(doc);
+    const win = doc.defaultView!;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const setup = makeView({ status: 'ready', set: readySet([changed('a.md', 'M'), changed('b.md', 'M')]) });
+    view = setup.view;
+    const contentEl = doc.createElement('div');
+    doc.body.append(contentEl);
+    Object.assign(view, { contentEl });
+    await view.onOpen();
+    const first = row(view, 'a.md');
+    const second = row(view, 'b.md');
+    first.focus();
+    first.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(doc.activeElement).toBe(second);
+    expect(second.classList.contains('has-focus')).toBe(true);
+    const position = vi.spyOn(Menu.prototype, 'showAtPosition');
+    try {
+      second.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true }));
+      expect(position).toHaveBeenCalledWith(expect.any(Object), doc);
+      Menu.instances.at(-1)!.items.find((item) => item.title === 'Copy vault location')!.callback?.();
+      expect(writeText).toHaveBeenCalledWith('b.md');
+    } finally { position.mockRestore(); }
+  });
+
   it('copies the vault location and toggles folders from the folder menu', async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
@@ -212,6 +241,29 @@ describe('changes view', () => {
     expect(row(view, 'a/b.md')).toBeNull();
     expect(view.contentEl.querySelector('.nav-header')).toBe(header);
     expect(view.contentEl.querySelector('.unc-tree')).toBe(tree);
+  });
+
+  it('keeps collapsed folders while temporarily filtered or clean', async () => {
+    const files = [changed('a/b.md', 'M')];
+    const setup = makeView({ status: 'ready', set: readySet(files) }, {
+      settings: { ...DEFAULT_CHANGES_SETTINGS, collapsedFolders: ['a'] },
+    });
+    view = setup.view;
+    await view.onOpen();
+    expect(view.contentEl.querySelector('[aria-label="Expand all folders"]')).not.toBeNull();
+    setup.emit({ status: 'ready', set: readySet([changed('other.md', 'U')]) });
+    setup.emit({ status: 'ready', set: readySet([]) });
+    setup.emit({ status: 'ready', set: readySet(files) });
+    expect(row(view, 'a').getAttribute('aria-expanded')).toBe('false');
+    expect(row(view, 'a/b.md')).toBeNull();
+  });
+
+  it('can retry transient failures from the empty pane', async () => {
+    const setup = makeView({ status: 'error', kind: 'timeout', message: 'Git took too long.' });
+    view = setup.view;
+    await view.onOpen();
+    view.contentEl.querySelector('button')!.click();
+    expect(setup.controller.refreshNow).toHaveBeenCalledTimes(1);
   });
 
   it('collapses and expands every folder from the header', async () => {

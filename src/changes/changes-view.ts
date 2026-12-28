@@ -1,6 +1,6 @@
 import { ItemView, Menu, Notice, debounce, setIcon, setTooltip, type Debouncer, type WorkspaceLeaf } from 'obsidian';
 import type { ChangesController } from './controller';
-import { buildTree, sortedFiles, sortedFolders, type TreeNode } from './model';
+import { BADGE_LABEL, buildTree, fileName, sortedFiles, sortedFolders, type TreeNode } from './model';
 import type { ChangedFile, ChangesState, ChangeStatus } from './types';
 
 export const CHANGES_VIEW = 'uncommitted-changes-view';
@@ -11,19 +11,6 @@ export interface ChangesViewHost {
   open(file: ChangedFile): void | Promise<void>;
   discard(file: ChangedFile): void;
   openSettings(): void;
-}
-
-const BADGE_LABEL: Record<ChangeStatus, string> = {
-  A: 'Added',
-  M: 'Modified',
-  D: 'Deleted',
-  R: 'Renamed',
-  U: 'Untracked',
-  '!': 'Conflict',
-};
-
-function fileName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1);
 }
 
 /** File name as the file explorer shows it: without its extension, which non-Markdown files show as a tag. */
@@ -61,6 +48,8 @@ export class ChangesView extends ItemView {
   private readonly collapsed = new Set<string>();
   private readonly files = new Map<string, ChangedFile>();
   private collapsedInitialized = false;
+  private tree?: { files: ChangedFile[]; root: TreeNode; paths: string[] };
+  private rows?: HTMLElement[];
   private readonly saveCollapsed: Debouncer<[], void>;
   private collapseButton?: HTMLElement;
   private summaryEl?: HTMLElement;
@@ -71,7 +60,7 @@ export class ChangesView extends ItemView {
 
   constructor(leaf: WorkspaceLeaf, private readonly host: ChangesViewHost) {
     super(leaf);
-    this.saveCollapsed = debounce(() => { void this.host.controller.saveCollapsedFolders([...this.collapsed].sort()); }, 500, true);
+    this.saveCollapsed = debounce(() => { void this.host.controller.saveCollapsedFolders([...this.collapsed].slice(-200)); }, 500, true);
   }
 
   getViewType(): string {
@@ -123,7 +112,8 @@ export class ChangesView extends ItemView {
     });
     this.treeEl.addEventListener('focusout', (event) => {
       const next = event.relatedTarget;
-      if (!(next instanceof Node) || !this.treeEl?.contains(next)) {
+      const win = this.treeEl?.ownerDocument.defaultView;
+      if (!win || !(next instanceof win.Node) || !this.treeEl?.contains(next)) {
         for (const row of this.visibleRows()) row.removeClass('has-focus');
       }
     });
@@ -150,8 +140,15 @@ export class ChangesView extends ItemView {
     const active = tree.ownerDocument.activeElement;
     const hadFocus = active !== null && tree.contains(active);
 
+    if (state.status !== 'ready') this.tree = undefined;
+    else if (state.set.files !== this.tree?.files) {
+      this.initializeCollapsed();
+      const root = buildTree(state.set.files);
+      this.tree = { files: state.set.files, root, paths: this.folderPaths(root) };
+    }
+    this.rows = undefined;
     this.renderSummary(state);
-    this.updateCollapseButton(state);
+    this.updateCollapseButton();
     tree.empty();
     this.files.clear();
     this.renderBody(state, tree);
@@ -176,9 +173,9 @@ export class ChangesView extends ItemView {
     summary.createSpan({ cls: 'unc-summary-deleted', text: `−${deleted}` });
   }
 
-  private updateCollapseButton(state: ChangesState): void {
+  private updateCollapseButton(): void {
     const button = this.collapseButton!;
-    const folders = state.status === 'ready' ? this.folderPaths(buildTree(state.set.files)) : [];
+    const folders = this.tree?.paths ?? [];
     const allCollapsed = folders.length > 0 && folders.every((path) => this.collapsed.has(path));
     const label = allCollapsed ? 'Expand all folders' : 'Collapse all folders';
     setIcon(button, allCollapsed ? 'chevrons-up-down' : 'chevrons-down-up');
@@ -191,9 +188,7 @@ export class ChangesView extends ItemView {
   }
 
   private toggleAllFolders(): void {
-    const state = this.host.controller.getState();
-    if (state.status !== 'ready') return;
-    const folders = this.folderPaths(buildTree(state.set.files));
+    const folders = this.tree?.paths ?? [];
     if (!folders.length) return;
     const allCollapsed = folders.every((path) => this.collapsed.has(path));
     if (allCollapsed) for (const path of folders) this.collapsed.delete(path);
@@ -210,7 +205,10 @@ export class ChangesView extends ItemView {
     if (state.status === 'error') {
       const error = container.createDiv({ cls: 'pane-empty unc-state unc-error' });
       error.createDiv({ cls: 'unc-error-message', text: state.message });
-      if (state.kind === 'git-missing') {
+      if (state.kind === 'timeout' || state.kind === 'other') {
+        const retry = error.createDiv({ cls: 'pane-empty-actions' }).createEl('button', { text: 'Retry' });
+        retry.addEventListener('click', () => { void this.host.controller.refreshNow(); });
+      } else if (state.kind === 'git-missing') {
         const actions = error.createDiv({ cls: 'pane-empty-actions' });
         const button = actions.createEl('button', { cls: 'mod-cta unc-settings-button', text: 'Open settings' });
         button.addEventListener('click', () => this.host.openSettings());
@@ -221,10 +219,7 @@ export class ChangesView extends ItemView {
       container.createDiv({ cls: 'pane-empty unc-state unc-empty', text: 'No changes since last commit' });
       return;
     }
-    this.initializeCollapsed();
-    const tree = buildTree(state.set.files);
-    this.pruneCollapsed(tree);
-    this.renderNode(tree, container, 1);
+    if (this.tree) this.renderNode(this.tree.root, container, 1);
   }
 
   private renderNode(node: TreeNode, container: HTMLElement, level: number): void {
@@ -271,7 +266,8 @@ export class ChangesView extends ItemView {
       else this.collapsed.add(folder.path);
       this.saveCollapsed();
       apply(expand);
-      this.updateCollapseButton(this.host.controller.getState());
+      this.rows = undefined;
+      this.updateCollapseButton();
       this.syncRovingRow();
     });
   }
@@ -316,7 +312,7 @@ export class ChangesView extends ItemView {
         .setIcon(expanded ? 'chevrons-down-up' : 'chevrons-up-down').onClick(() => row.click()));
     }
     // Not "Copy path": the upstream lint config treats PATH as an acronym and forbids disabling the rule.
-    menu.addItem((item) => item.setSection('action').setTitle('Copy vault location').setIcon('copy').onClick(() => { void this.copyPath(path); }));
+    menu.addItem((item) => item.setSection('action').setTitle('Copy vault location').setIcon('copy').onClick(() => { void this.copyPath(path, row.ownerDocument); }));
     if (file) this.addDiscardItems(menu, file);
 
     row.addClass('has-active-menu');
@@ -325,7 +321,7 @@ export class ChangesView extends ItemView {
       menu.showAtMouseEvent(event);
     } else {
       const rect = row.getBoundingClientRect();
-      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+      menu.showAtPosition({ x: rect.left, y: rect.bottom }, row.ownerDocument);
     }
   }
 
@@ -343,9 +339,11 @@ export class ChangesView extends ItemView {
     if (!allowed) menu.addItem((item) => item.setSection('danger').setIsLabel(true).setTitle(reason));
   }
 
-  private async copyPath(path: string): Promise<void> {
+  private async copyPath(path: string, doc: Document): Promise<void> {
     try {
-      await navigator.clipboard.writeText(path);
+      const clipboard = doc.defaultView?.navigator.clipboard;
+      if (!clipboard) throw new Error('Clipboard unavailable.');
+      await clipboard.writeText(path);
       new Notice('Copied to the clipboard.');
     } catch {
       new Notice('Unable to copy to the clipboard.');
@@ -354,12 +352,13 @@ export class ChangesView extends ItemView {
 
   /** Rows currently in the tree, in display order; collapsed folders keep their children detached. */
   private visibleRows(): HTMLElement[] {
-    return Array.from(this.treeEl?.querySelectorAll<HTMLElement>('.tree-item-self[data-path]') ?? []);
+    return this.rows ??= Array.from(this.treeEl?.querySelectorAll<HTMLElement>('.tree-item-self[data-path]') ?? []);
   }
 
   private rowFromEvent(event: Event): HTMLElement | null {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) return null;
+    const win = this.treeEl?.ownerDocument.defaultView;
+    if (!win || !(target instanceof win.Element)) return null;
     const row = target.closest<HTMLElement>('.tree-item-self[data-path]');
     return row && this.treeEl?.contains(row) ? row : null;
   }
@@ -439,18 +438,6 @@ export class ChangesView extends ItemView {
     if (this.collapsedInitialized) return;
     this.collapsedInitialized = true;
     for (const path of this.host.controller.changesSettings().collapsedFolders) this.collapsed.add(path);
-  }
-
-  private pruneCollapsed(tree: TreeNode): void {
-    const existing = new Set(this.folderPaths(tree));
-    let changed = false;
-    for (const path of [...this.collapsed]) {
-      if (!existing.has(path)) {
-        this.collapsed.delete(path);
-        changed = true;
-      }
-    }
-    if (changed) this.saveCollapsed();
   }
 
   private folderPaths(node: TreeNode): string[] {

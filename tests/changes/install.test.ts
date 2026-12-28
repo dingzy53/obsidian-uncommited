@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App, Plugin } from 'obsidian';
 import { installChanges } from '../../src/changes';
-import { CHANGES_VIEW } from '../../src/changes/changes-view';
+import { CHANGES_VIEW, type ChangesView } from '../../src/changes/changes-view';
 import { PLAIN_DIFF_VIEW } from '../../src/changes/plain-diff-view';
 import { DEFAULT_CHANGES_SETTINGS } from '../../src/changes/settings';
 import type { ChangesSettings } from '../../src/changes/types';
@@ -101,6 +101,37 @@ describe('installChanges wiring', () => {
     expect(commands.find((command) => command.id === 'discard-current-file')?.checkCallback?.(true)).toBe(false);
   });
 
+  it('passes the focus preference through registered sidebar row clicks', async () => {
+    const { plugin, views, ensureSideLeaf } = makePlugin();
+    const openFile = vi.fn(async () => {});
+    const openDiff = vi.fn(async () => {});
+    Object.assign(plugin.app.workspace, { on: () => ({ dispose() {} }), getLeavesOfType: () => [], getLeaf: () => ({ openFile }) });
+    Object.assign(plugin.app.vault, { getFileByPath: (path: string) => ({ path }) });
+    const controller = installChanges(plugin as unknown as Plugin, {
+      openDiff, vaultRoot: '/vault', settings: () => plugin.settings,
+      changesSettings: () => plugin.changesSettings, saveChangesSettings: plugin.saveChangesSettings,
+      saveCollapsedFolders: plugin.saveCollapsedFolders,
+    });
+    const files = ['note.md', 'data.json'].map((path) => ({ path, status: 'M' as const, added: 1, deleted: 0, binary: false }));
+    vi.spyOn(controller, 'getState').mockReturnValue({
+      status: 'ready', set: { files, head: 'abc', added: 2, deleted: 0, updatedAt: 1 },
+    });
+    const view = views.get(CHANGES_VIEW)!({}) as ChangesView;
+    view.app = plugin.app;
+    await view.onOpen();
+    try {
+      view.contentEl.querySelectorAll<HTMLElement>('.unc-row').forEach((row) => row.click());
+      await flush();
+      expect(openFile).toHaveBeenCalledWith({ path: 'note.md' }, { active: false });
+      expect(openDiff).toHaveBeenCalledWith('note.md', false);
+      expect(ensureSideLeaf).toHaveBeenCalledWith(PLAIN_DIFF_VIEW, 'right', expect.objectContaining({ active: false }));
+    } finally {
+      await view.onClose();
+      view.unload();
+      controller.unload();
+    }
+  });
+
   it('creates an accessible status bar item and opens the left view from it', async () => {
     const { plugin, status, ensureSideLeaf } = makePlugin();
     installChanges(plugin as unknown as Plugin, {
@@ -137,4 +168,22 @@ describe('installChanges wiring', () => {
     });
     expect(status.classList.contains('unc-status-hidden')).toBe(true);
   });
+});
+
+it('closes the active discard dialog on plugin unload', () => {
+  const { plugin, commands, cleanups } = makePlugin();
+  const controller = installChanges(plugin as unknown as Plugin, {
+    openDiff: vi.fn(async () => {}), vaultRoot: '/vault',
+    settings: () => plugin.settings, changesSettings: () => plugin.changesSettings,
+    saveChangesSettings: plugin.saveChangesSettings, saveCollapsedFolders: plugin.saveCollapsedFolders,
+  });
+  vi.spyOn(controller, 'find').mockReturnValue({ path: 'gone.md', status: 'D', added: 0, deleted: 1, binary: false });
+  vi.spyOn(controller, 'headBlob').mockResolvedValue(Buffer.from('HEAD'));
+  const discard = commands.find((command) => command.id === 'discard-current-file')!;
+  discard.checkCallback!(false);
+  discard.checkCallback!(false);
+  expect(document.querySelectorAll('.unc-discard-modal')).toHaveLength(1);
+  cleanups.forEach((cleanup) => cleanup());
+  expect(document.querySelector('.unc-discard-modal')).toBeNull();
+  controller.unload();
 });

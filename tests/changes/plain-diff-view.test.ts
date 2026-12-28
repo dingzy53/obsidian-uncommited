@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { App, WorkspaceLeaf } from 'obsidian';
 import type { ChangesController } from '../../src/changes/controller';
+import type { DiffComputation } from '../../src/background-diff';
 import { PlainDiffView } from '../../src/changes/plain-diff-view';
 import type { ChangeSet, ChangedFile, ChangesState } from '../../src/changes/types';
 import { DEFAULT_SETTINGS } from '../../src/options';
@@ -17,26 +18,30 @@ function readySet(files: ChangedFile[]): ChangeSet {
 }
 
 function makeView(file: ChangedFile, options: {
+  calculate?: DiffComputation;
   head?: Buffer | null;
-  content?: string;
+  headSize?: number;
+  content?: string | Buffer;
   size?: number;
   missing?: boolean;
   state?: ChangesState;
 } = {}) {
   const state: ChangesState = options.state ?? { status: 'ready', set: readySet([file]) };
+  const headBlob = vi.fn(async () => options.head ?? null);
+  const headSize = vi.fn(async () => options.headSize ?? options.head?.length ?? null);
   const controller = {
     getState: () => state,
     subscribe: () => () => {},
-    headBlob: async () => options.head ?? null,
+    headBlob, headSize,
   } as unknown as ChangesController;
-  const target = options.missing ? null : { path: file.path, stat: { size: options.size ?? Buffer.byteLength(options.content ?? '') } };
+  const target = options.missing ? null : { path: file.path, stat: { mtime: 1, size: options.size ?? Buffer.byteLength(options.content ?? '') } };
   const app = {
-    vault: { getFileByPath: () => target, cachedRead: async () => options.content ?? '' },
+    vault: { getFileByPath: () => target, readBinary: async () => new Uint8Array(Buffer.from(options.content ?? '')).buffer },
   } as unknown as App;
   const settings = { ...DEFAULT_SETTINGS };
-  const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings });
+  const view = new PlainDiffView({} as WorkspaceLeaf, { controller, app, settings: () => settings, calculate: options.calculate });
   document.body.append(view.contentEl);
-  return { view, settings };
+  return { view, settings, headBlob, headSize, target };
 }
 
 let view: PlainDiffView | undefined;
@@ -69,6 +74,85 @@ describe('plain diff view', () => {
     await view.setPath('gone.md');
     expect(view.contentEl.querySelectorAll('.unc-diff-deleted')).toHaveLength(2);
     expect(view.contentEl.querySelectorAll('.unc-diff-added')).toHaveLength(0);
+  });
+
+  it('uses the original HEAD path for a renamed file', async () => {
+    const setup = makeView(changed('a.txt', 'R', { oldPath: 'folder/b.txt' }), {
+      head: Buffer.from('same\nbefore'), content: 'same\nafter',
+    });
+    view = setup.view;
+    await view.setPath('a.txt');
+    expect(setup.headBlob).toHaveBeenCalledWith('folder/b.txt', expect.any(AbortSignal));
+    expect(view.contentEl.querySelector('.unc-plain-folder')?.textContent).toBe('folder/b.txt → a.txt');
+    expect(view.contentEl.querySelectorAll('.unc-diff-deleted')).toHaveLength(1);
+  });
+
+  it('never checks out the binary payload just to compare sizes', async () => {
+    const setup = makeView(changed('new.pdf', 'R', { oldPath: 'old.pdf' }), {
+      headSize: 40 * 1024 * 1024, size: 50 * 1024 * 1024,
+    });
+    view = setup.view;
+    await view.setPath('new.pdf');
+    expect(setup.headBlob).not.toHaveBeenCalled();
+    expect(setup.headSize).toHaveBeenCalledWith('old.pdf');
+    expect(view.contentEl.querySelector('.unc-plain-sizes')?.textContent).toBe('HEAD 40.0 MiB → current 50.0 MiB');
+  });
+
+  it('keeps the same DOM on unrelated refreshes and restores scroll after target changes', async () => {
+    const setup = makeView(changed('a.txt', 'M'), { content: 'updated' });
+    view = setup.view;
+    await view.setPath('a.txt');
+    const body = view.contentEl.querySelector('.unc-plain-body')!;
+    body.scrollTop = 42;
+    body.scrollLeft = 9;
+    await view.setPath('a.txt');
+    expect(view.contentEl.querySelector('.unc-plain-body')).toBe(body);
+    expect(setup.headBlob).toHaveBeenCalledTimes(1);
+    setup.target!.stat.mtime++;
+    await view.setPath('a.txt');
+    expect(setup.headBlob).toHaveBeenCalledTimes(2);
+    expect(view.contentEl.querySelector('.unc-plain-body')).toMatchObject({ scrollTop: 42, scrollLeft: 9 });
+  });
+
+  it('cancels stale background calculations and skips inline work for plain text', async () => {
+    let active: AbortSignal | undefined;
+    const calculate: DiffComputation = (_before, _after, _context, _limits, signal, refine) => {
+      expect(refine).toBe(false);
+      active = signal;
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Cancelled'))));
+    };
+    const setup = makeView(changed('a.txt', 'M'), { calculate, content: 'updated' });
+    view = setup.view;
+    const first = view.setPath('a.txt');
+    await vi.waitFor(() => expect(active).toBeDefined());
+    await view.setPath(undefined);
+    await first;
+    expect(active?.aborted).toBe(true);
+    expect(view.contentEl.textContent).toBe('No file selected');
+  });
+
+  it('retries failed reads and ignores late results after unloading', async () => {
+    const setup = makeView(changed('a.txt', 'M'));
+    setup.headBlob.mockRejectedValueOnce(new Error('Busy'));
+    view = setup.view;
+    await view.onOpen();
+    await view.setPath('a.txt');
+    expect(view.contentEl.textContent).toContain('Busy');
+    setup.headBlob.mockResolvedValueOnce(Buffer.from('before'));
+    const next = view.setPath('a.txt');
+    view.unload();
+    await next;
+    expect(setup.headBlob).toHaveBeenCalledTimes(2);
+    expect(view.contentEl.textContent).not.toContain('Busy');
+    expect(view.contentEl.textContent).not.toContain('before');
+  });
+
+  it.each(['head', 'content'] as const)('warns about invalid UTF-8 in %s', async (side) => {
+    const setup = makeView(changed('a.txt', 'M'), { [side]: Buffer.from([0xe9]) });
+    view = setup.view;
+    await view.setPath('a.txt');
+    expect(view.contentEl.textContent).toContain('Unsupported text encoding');
+    expect(view.contentEl.querySelector('.unc-diff-rows')).toBeNull();
   });
 
   it('reports binary files with both sizes', async () => {

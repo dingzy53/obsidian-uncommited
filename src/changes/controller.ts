@@ -7,7 +7,8 @@ import type { ChangeSet, ChangedFile, ChangesErrorKind, ChangesSettings, Changes
 
 export interface ChangesReader {
   readChangeSet(settings: ChangesSettings, isExcluded: (path: string) => boolean): Promise<ChangeSet>;
-  readHeadBlob(path: string): Promise<Buffer | null>;
+  readHeadSize(path: string): Promise<number | null>;
+  readHeadBlob(path: string, signal?: AbortSignal): Promise<Buffer | null>;
   dispose(): void;
 }
 
@@ -51,7 +52,6 @@ export class ChangesController extends Component {
   }
 
   onload(): void {
-    this.registerEvent(this.host.app.vault.on('create', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('modify', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('delete', (file: TAbstractFile) => this.onVaultChange(file.path)));
     this.registerEvent(this.host.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
@@ -59,7 +59,11 @@ export class ChangesController extends Component {
       this.requestRefresh();
     }));
     this.registerDomEvent(window, 'focus', () => this.requestRefresh());
-    this.host.app.workspace.onLayoutReady(() => this.requestRefresh());
+    this.host.app.workspace.onLayoutReady(() => {
+      if (this.stopped) return;
+      this.registerEvent(this.host.app.vault.on('create', (file: TAbstractFile) => this.onVaultChange(file.path)));
+      this.requestRefresh();
+    });
   }
 
   onunload(): void {
@@ -156,13 +160,18 @@ export class ChangesController extends Component {
     return adjacentFile(this.files(), this.activePath(), direction);
   }
 
-  headBlob(path: string): Promise<Buffer | null> {
-    return this.reader.readHeadBlob(path);
+  headSize(path: string): Promise<number | null> {
+    return this.reader.readHeadSize(path);
+  }
+
+  headBlob(path: string, signal?: AbortSignal): Promise<Buffer | null> {
+    return this.reader.readHeadBlob(path, signal);
   }
 
   /** Whether the discard flow can act on this file through the Vault API. */
   canDiscard(file: ChangedFile): boolean {
-    if (file.status === 'R' || file.status === '!') return false;
+    if (file.unsupported || file.status === 'R' || file.status === '!') return false;
+    if (file.path.split('/').some((part) => part.startsWith('.'))) return false;
     if (file.status === 'D') return true;
     return this.host.app.vault.getFileByPath(file.path) !== null;
   }

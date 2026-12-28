@@ -1,29 +1,20 @@
 import { ItemView, type App, type ViewStateResult, type WorkspaceLeaf } from 'obsidian';
-import { computeDiff } from '../diff';
+import type { DiffComputation } from '../background-diff';
+import { assertTextSize, computeDiff } from '../diff';
 import type { DiffSettings } from '../options';
+import { isBinaryExtension } from './git-status';
 import type { ChangesController } from './controller';
-import type { ChangedFile, ChangeStatus } from './types';
+import { BADGE_LABEL, fileName } from './model';
+import type { ChangedFile } from './types';
 
 export const PLAIN_DIFF_VIEW = 'uncommitted-plain-diff-view';
 export const PLAIN_DIFF_ICON = 'file-text';
 
 export interface PlainDiffViewHost {
   controller: ChangesController;
+  calculate?: DiffComputation;
   app: App;
   settings(): DiffSettings;
-}
-
-const BADGE_LABEL: Record<ChangeStatus, string> = {
-  A: 'Added',
-  M: 'Modified',
-  D: 'Deleted',
-  R: 'Renamed',
-  U: 'Untracked',
-  '!': 'Conflict',
-};
-
-function fileName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1);
 }
 
 function folderName(path: string): string {
@@ -47,6 +38,9 @@ function formatBytes(bytes: number): string {
 export class PlainDiffView extends ItemView {
   private path?: string;
   private revision = 0;
+  private pending?: AbortController;
+  private displayedPath?: string;
+  private signature?: string;
 
   constructor(leaf: WorkspaceLeaf, private readonly host: PlainDiffViewHost) {
     super(leaf);
@@ -82,6 +76,11 @@ export class PlainDiffView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.contentEl.addClass('unc-plain-diff');
+    this.register(() => {
+      this.revision++;
+      this.pending?.abort();
+      this.signature = undefined;
+    });
     this.register(this.host.controller.subscribe(() => { void this.render(); }));
     await this.render();
   }
@@ -94,25 +93,37 @@ export class PlainDiffView extends ItemView {
       badge.setAttribute('aria-label', BADGE_LABEL[file.status]);
     }
     title.createSpan({ cls: 'unc-plain-name', text: fileName(path) });
-    if (file) title.createSpan({ cls: 'unc-plain-counts', text: `+${file.added} −${file.deleted}` });
-    header.createDiv({ cls: 'unc-plain-folder', text: folderName(path) });
+    if (file) {
+      title.createSpan({ cls: 'unc-plain-counts', text: `+${file.added} −${file.deleted}` })
+        .setAttribute('aria-label', `${file.added} lines added, ${file.deleted} lines deleted`);
+    }
+    header.createDiv({ cls: 'unc-plain-folder', text: file?.oldPath ? `${file.oldPath} → ${path}` : folderName(path) });
   }
 
-  private render(): Promise<void> {
-    const revision = ++this.revision;
-    return this.renderContent(revision);
-  }
-
-  private async renderContent(revision: number): Promise<void> {
+  private async render(): Promise<void> {
     const path = this.path;
     const state = this.host.controller.getState();
+    const file = state.status === 'ready' ? state.set.files.find((candidate) => candidate.path === path) : undefined;
+    const stat = file && this.host.app.vault.getFileByPath(file.path)?.stat;
+    const { maxFileMiB, maxLines, contextLines, gitPath } = this.host.settings();
+    const signature = file && state.status === 'ready'
+      ? JSON.stringify([state.set.head, file, stat?.mtime, stat?.size, maxFileMiB, maxLines, contextLines, gitPath])
+      : undefined;
+    if (signature && signature === this.signature) return;
+    const revision = ++this.revision;
+    this.pending?.abort();
+    this.pending = undefined;
+    this.signature = signature;
+    const previous = this.displayedPath === path ? this.contentEl.querySelector('.unc-plain-body') : null;
+    const top = previous?.scrollTop ?? 0;
+    const left = previous?.scrollLeft ?? 0;
+    this.displayedPath = path;
     this.contentEl.empty();
     this.contentEl.addClass('unc-plain-diff');
     if (!path) {
       this.contentEl.createDiv({ cls: 'pane-empty unc-state', text: 'No file selected' });
       return;
     }
-    const file = state.status === 'ready' ? state.set.files.find((candidate) => candidate.path === path) : undefined;
     this.renderHeader(path, file);
     const body = this.contentEl.createDiv({ cls: 'unc-plain-body' });
 
@@ -128,24 +139,31 @@ export class PlainDiffView extends ItemView {
       body.createDiv({ cls: 'pane-empty unc-state unc-empty', text: 'No longer changed' });
       return;
     }
+    const pending = this.pending = new AbortController();
     try {
-      if (file.binary) await this.renderBinary(file, body, revision);
-      else await this.renderText(file, body, revision);
+      if (file.binary || isBinaryExtension(file.path)) await this.renderBinary(file, body, revision);
+      else await this.renderText(file, body, revision, pending.signal);
+      if (revision !== this.revision) return;
+      body.scrollTop = top;
+      body.scrollLeft = left;
     } catch (error) {
       if (revision !== this.revision) return;
+      this.signature = undefined;
       body.createDiv({ cls: 'pane-empty unc-state unc-error-message', text: error instanceof Error ? error.message : 'Unable to read this file.' });
+    } finally {
+      if (this.pending === pending) this.pending = undefined;
     }
   }
 
   private async renderBinary(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
-    const head = await this.host.controller.headBlob(file.path);
+    const head = await this.host.controller.headSize(file.oldPath ?? file.path);
     if (revision !== this.revision) return;
     this.renderBinarySizes(file, body, head);
   }
 
-  private renderBinarySizes(file: ChangedFile, body: HTMLElement, head: Buffer | null): void {
+  private renderBinarySizes(file: ChangedFile, body: HTMLElement, head: number | null): void {
     const target = this.host.app.vault.getFileByPath(file.path);
-    const headSize = head?.length ?? 0;
+    const headSize = head ?? 0;
     const currentSize = target?.stat.size ?? 0;
     const added = file.status === 'A' || file.status === 'U' || head === null;
     const deleted = file.status === 'D';
@@ -156,13 +174,13 @@ export class PlainDiffView extends ItemView {
     body.createDiv({ cls: 'unc-plain-sizes', text: sizes });
   }
 
-  private async renderText(file: ChangedFile, body: HTMLElement, revision: number): Promise<void> {
-    const limits = this.host.settings();
-    const head = await this.host.controller.headBlob(file.path);
+  private async renderText(file: ChangedFile, body: HTMLElement, revision: number, signal: AbortSignal): Promise<void> {
+    const limits = { ...this.host.settings(), ignoreTablePadding: false };
+    const head = await this.host.controller.headBlob(file.oldPath ?? file.path, signal);
     if (revision !== this.revision) return;
     // Git reports filtered files, such as images in Git LFS, as text.
     if (head?.includes(0)) {
-      this.renderBinarySizes(file, body, head);
+      this.renderBinarySizes(file, body, head?.length ?? null);
       return;
     }
     const target = this.host.app.vault.getFileByPath(file.path);
@@ -173,32 +191,43 @@ export class PlainDiffView extends ItemView {
       this.renderTooLarge(body, headSize, currentSize);
       return;
     }
-    const before = head?.toString('utf8') ?? '';
-    let after = '';
+    let current: Uint8Array | undefined;
     if (target) {
       try {
-        after = await this.host.app.vault.cachedRead(target);
+        current = new Uint8Array(await this.host.app.vault.readBinary(target));
       } catch {
-        if (revision !== this.revision) return;
-        body.createDiv({ cls: 'pane-empty unc-state unc-error-message', text: 'Unable to read the current file.' });
-        return;
+        throw new Error('Unable to read the current file.');
       }
       if (revision !== this.revision) return;
-      if (after.includes('\0')) {
-        this.renderBinarySizes(file, body, head);
+      if (current.includes(0)) {
+        this.renderBinarySizes(file, body, head?.length ?? null);
         return;
       }
     }
-
-    let diff;
+    let before: string;
+    let after: string;
     try {
-      diff = computeDiff(before, after, limits.contextLines, limits);
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      before = decoder.decode(head ?? undefined);
+      after = decoder.decode(current);
+    } catch {
+      body.createDiv({ cls: 'unc-plain-notice', text: 'Unsupported text encoding. Use Git to compare the original bytes.' });
+      return;
+    }
+
+    try {
+      assertTextSize(before, limits);
+      assertTextSize(after, limits);
     } catch (error) {
       if (revision !== this.revision) return;
       this.renderTooLarge(body, headSize, currentSize, error instanceof Error ? error.message : undefined);
       return;
     }
 
+    const diff = this.host.calculate
+      ? await this.host.calculate(before, after, limits.contextLines, limits, signal, false)
+      : computeDiff(before, after, limits.contextLines, limits);
+    if (revision !== this.revision) return;
     const rows = body.createDiv({ cls: 'unc-diff-rows' });
     diff.hunks.forEach((hunk, index) => {
       if (index) rows.createDiv({ cls: 'unc-diff-separator', text: '⋯' });

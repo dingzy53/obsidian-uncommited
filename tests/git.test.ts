@@ -157,6 +157,32 @@ describe('read-only Git HEAD baseline', () => {
     expect(await readGitBaseline(root, 'new.md')).toMatchObject({ content: '', isNew: true });
   });
 
+  it('compares a renamed note with the original HEAD in batches and fresh restoration reads', async () => {
+    await note('café [old].md', 'before\n'); await commit();
+    await git('mv', 'café [old].md', 'new.md');
+    await note('new.md', 'after\n');
+    await note('added.md', 'new\n'); await git('add', 'added.md');
+    const reader = new GitBaselineReader(root);
+    try {
+      const read = reader.batch(['new.md', 'added.md']);
+      expect(await read('new.md')).toMatchObject({ content: 'before\n', isNew: false });
+      expect(await read('added.md')).toMatchObject({ content: '', isNew: true });
+      expect(await readGitBaseline(root, 'new.md')).toEqual(await read('new.md'));
+    } finally { reader.dispose(); }
+  });
+
+  it('does not read renamed content from outside a nested vault', async () => {
+    await mkdir(join(root, 'vault'));
+    await note('outside.md', 'outside\n');
+    await note('vault/old.md', 'inside\n');
+    await commit();
+    await git('mv', 'outside.md', 'vault/added.md');
+    await git('mv', 'vault/old.md', 'vault/new.md');
+    const vault = join(root, 'vault');
+    expect(await readGitBaseline(vault, 'added.md')).toMatchObject({ content: '', isNew: true });
+    expect(await readGitBaseline(vault, 'new.md')).toMatchObject({ content: 'inside\n', isNew: false });
+  });
+
   it('refreshes after a new HEAD commit', async () => {
     await note('note.md', 'one\n'); await commit();
     const before = await readGitBaseline(root, 'note.md');

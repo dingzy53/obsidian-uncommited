@@ -6,6 +6,8 @@ import { assertTextSize } from './diff';
 import { DEFAULT_SETTINGS, type DocumentLimits } from './options';
 import { PluginError, type ErrorValues } from './errors';
 
+import { gitEnvironment } from './git-environment';
+
 const exec = promisify(execFile);
 
 export interface GitBaseline {
@@ -66,7 +68,7 @@ export class GitBaselineReader {
       const { stdout } = await exec(this.gitPath, args, {
         cwd, encoding: 'utf8', windowsHide: true, shell: false,
         signal: this.controller.signal, timeout: 8_000, maxBuffer: this.limits.maxFileMiB * 1024 * 1024 + 64 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' },
+        env: gitEnvironment(this.gitPath),
       });
       return stdout;
     } catch (error) {
@@ -109,6 +111,7 @@ export class GitBaselineReader {
         let head: string | null;
         try { head = (await this.run(root, ['rev-parse', '--verify', '--quiet', 'HEAD'])).trim(); }
         catch (error) { if ((error as ProcessError).code === 1) head = null; else throw error; }
+        let renames: Promise<Map<string, string>> | undefined;
         // Bound argv size on Windows; don't scan the whole index of a larger parent repo.
         for (let start = 0; start < files.length; start += 32) {
           const chunk = files.slice(start, start + 32);
@@ -121,7 +124,11 @@ export class GitBaselineReader {
               if (!entries?.length) throw new GitReadError('untracked', 'This document is not tracked by Git. Run git add, then refresh the diff.', undefined, head);
               if (entries.some((entry) => !/^\d+ [0-9a-f]+ 0$/.test(entry))) throw new GitReadError('conflict', 'This document has unresolved merge conflicts. Resolve them, then refresh.');
               if (entries.some((entry) => !/^100(?:644|755) /.test(entry))) throw new GitReadError('read', 'Symlinks and submodule files are not supported.');
-              const object = tree.get(file.path)?.[0];
+              let object = tree.get(file.path)?.[0];
+              if (!object && head) {
+                renames ??= this.renamedObjects(root, head);
+                object = (await renames).get(file.path);
+              }
               if (!object) { results.set(file.vaultPath, { content: '', head, isNew: true }); continue; }
               const blob = /^100(?:644|755) blob ([0-9a-f]+)$/.exec(object)?.[1];
               if (!blob) throw new GitReadError('read', 'The HEAD object is not a regular Markdown file.');
@@ -134,6 +141,21 @@ export class GitBaselineReader {
       }
     }
     return results;
+  }
+
+  /** Raw rename records already contain the original mode and full HEAD blob id. */
+  private async renamedObjects(root: string, head: string): Promise<Map<string, string>> {
+    const scope = relative(root, await realpath(this.vaultRoot));
+    const args = ['diff', '--cached', '--raw', '-z', '--no-abbrev', '--find-renames',
+      '--diff-filter=R', '--no-ext-diff', '--no-textconv', head, '--'];
+    if (scope && scope !== '..' && !scope.startsWith(`..${sep}`) && !isAbsolute(scope)) args.push(scope.split(sep).join('/'));
+    const records = (await this.run(root, args)).split('\0');
+    const objects = new Map<string, string>();
+    for (let i = 0; i + 2 < records.length; i += 3) {
+      const match = /^:(\d+) \d+ ([0-9a-f]+) [0-9a-f]+ R\d+$/.exec(records[i]!);
+      if (match) objects.set(records[i + 2]!, `${match[1]} blob ${match[2]}`);
+    }
+    return objects;
   }
 
   private entries(output: string): Map<string, string[]> {

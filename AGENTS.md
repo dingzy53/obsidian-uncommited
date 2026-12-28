@@ -36,10 +36,13 @@ Unicode coverage is still expected: use Latin text with accents and emoji in tes
 
 - Do not reformat, rename, or reorder upstream code.
 - Keep edits to upstream files small and listed here:
-  - `src/main.ts`: install the changes list, hook its settings, and drop the redundant second ribbon icon.
+  - `src/main.ts` installs the list, shares settings and worker ownership, checks view conflicts, reuses deferred tabs and limits idle polling.
+  - `src/git.ts` uses the shared Git environment and reads staged renames within the vault.
+  - `src/store.ts`, `src/panel.ts`, `src/diff.ts` and `esbuild.config.mjs` adapt the upstream worker to jsdiff. Keep the row identities shared across changes, hunks and inline maps.
+  - `src/options.ts` and `src/settings.ts` include the opt-in Markdown table padding setting.
   - `src/settings.ts`: append the **Changes list** group.
   - `styles.css`: append one delimited changes-list block.
-  - `package.json`: add the `install:vault` script.
+  - `package.json` adds `install:vault`, community review linting and release checks.
   - UI files: English literals replace upstream's `t()` calls and `src/i18n.ts` is removed.
   - `tests/helpers/obsidian.ts` and `tests/helpers/obsidian-setting.ts`: host-boundary stubs for the new tests.
 - To sync: `git fetch upstream && git merge upstream/main`, resolve only these touch points, then `npm ci && npm run check`.

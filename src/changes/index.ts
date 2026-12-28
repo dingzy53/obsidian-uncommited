@@ -1,4 +1,5 @@
 import { Notice, setTooltip, type Plugin } from 'obsidian';
+import type { DiffComputation } from '../background-diff';
 import type { DiffSettings } from '../options';
 import { ChangesController } from './controller';
 import { CHANGES_ICON, CHANGES_VIEW, ChangesView } from './changes-view';
@@ -8,6 +9,7 @@ import { PLAIN_DIFF_VIEW, PlainDiffView } from './plain-diff-view';
 import type { ChangedFile, ChangesSettings, ChangesState } from './types';
 
 export interface ChangesDeps {
+  calculate?: DiffComputation;
   openDiff(path: string, focus?: boolean): Promise<void>;
   /** Absolute filesystem path of the vault, which must be the repository root. */
   vaultRoot: string;
@@ -59,16 +61,22 @@ export function installChanges(plugin: Plugin, deps: ChangesDeps): ChangesContro
       app: plugin.app,
       openDiff: (path, shouldFocus) => deps.openDiff(path, shouldFocus),
       openPlainDiff,
-    }).catch((error: unknown) => {
+    }, { focus }).catch((error: unknown) => {
       new Notice(error instanceof Error ? error.message : 'Unable to open this file.');
     });
 
+  let activeDiscard: DiscardModal | undefined;
+  plugin.register(() => activeDiscard?.close());
   const discard = (file: ChangedFile): void => {
-    new DiscardModal(plugin.app, file, {
+    activeDiscard?.close();
+    const modal = new DiscardModal(plugin.app, file, {
       app: plugin.app,
-      headBlob: (path) => controller.headBlob(path),
+      headBlob: (path, signal) => controller.headBlob(path, signal),
       refresh: () => controller.requestRefresh(),
-    }).open();
+      onClose: () => { if (activeDiscard === modal) activeDiscard = undefined; },
+    });
+    activeDiscard = modal;
+    modal.open();
   };
 
   const openSettings = (): void => {
@@ -87,6 +95,7 @@ export function installChanges(plugin: Plugin, deps: ChangesDeps): ChangesContro
   }));
   plugin.registerView(PLAIN_DIFF_VIEW, (leaf) => new PlainDiffView(leaf, {
     controller,
+    calculate: deps.calculate,
     app: plugin.app,
     settings: () => deps.settings(),
   }));

@@ -18,6 +18,7 @@ describe('changes settings normalization', () => {
   it('trims, de-duplicates and drops blank patterns without dropping the empty list', () => {
     expect(normalizeChangesSettings({ excludePatterns: ['  .obsidian/  ', '.obsidian/', '', '  ', 7, '**/*.tmp'] }))
       .toMatchObject({ excludePatterns: ['.obsidian/', '**/*.tmp'] });
+    expect(normalizeChangesSettings({ excludePatterns: ['a\\b\\', 'a/b/'] }).excludePatterns).toEqual(['a/b/']);
     expect(normalizeChangesSettings({ excludePatterns: [] })).toMatchObject({ excludePatterns: [] });
   });
 

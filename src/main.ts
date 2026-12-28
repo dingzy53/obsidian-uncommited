@@ -2,6 +2,7 @@ import { editorInfoField, FileSystemAdapter, MarkdownView, Notice, Plugin, TFile
 import { editorDiffExtension } from './editor';
 import { GitBaselineReader, readGitBaseline, GitReadError, type BaselineRead, type GitBaseline } from './git';
 // fork: changes list
+import { matchesMarkdown } from './changes/open';
 import { installChanges } from './changes';
 import type { ChangesController } from './changes/controller';
 import { DEFAULT_CHANGES_SETTINGS, normalizeChangesSettings } from './changes/settings';
@@ -9,6 +10,8 @@ import type { ChangesSettings } from './changes/types';
 import { DIFF_ICON, DIFF_VIEW, DiffPanel } from './panel';
 import { DiffSettingTab } from './settings';
 import { DEFAULT_SETTINGS, normalizeSettings, type DiffSettings } from './options';
+import { BackgroundDiff } from './background-diff';
+import workerSource from 'bmd:diff-worker';
 import { DiffStore, type ReadyDiffState } from './store';
 import { normalizeText, type LineChange } from './diff';
 import { executeChangeRevert } from './revert';
@@ -39,6 +42,7 @@ export default class BetterMdDiff extends Plugin {
   async onload(): Promise<void> {
     // fork: read both upstream settings and the changes list settings once.
     const raw = await this.loadData() as Record<string, unknown> | null;
+    if (this.stopped) return;
     this.changesSettings = normalizeChangesSettings(raw?.changes, this.changesDefaults());
     this.appliedShowUntracked = this.changesSettings.showUntracked;
     this.settings = normalizeSettings(raw);
@@ -48,18 +52,26 @@ export default class BetterMdDiff extends Plugin {
       new Notice('Uncommitted works with local repositories on desktop only.');
       return;
     }
+    try {
+      this.registerView(DIFF_VIEW, (leaf) => new DiffPanel(leaf, {
+        store: this.store,
+        settings: () => this.settings,
+        currentPath: () => this.selectedPath,
+        refresh: (path) => this.refresh(path, true),
+        navigate: (path, line, focus, center) => { void this.navigate(path, line, focus, center); },
+        revert: (snapshot, change) => this.confirmRevert(snapshot, change),
+      }));
+    } catch (error) {
+      if (!(error instanceof Error) || !/already|duplicate|existing view/i.test(error.message)) throw error;
+      new Notice('The diff view is already registered. Disable Better MD Diff and reload Uncommitted.');
+      return;
+    }
     this.reader = new GitBaselineReader(adapter.getBasePath(), this.settings.gitPath, this.settings);
     this.register(() => this.reader.dispose());
-    this.store = new DiffStore((path) => this.readBaselineWithUntracked(path), this.settings.contextLines, this.settings);
+    const background = new BackgroundDiff(workerSource);
+    this.register(() => background.dispose());
+    this.store = new DiffStore((path) => this.readBaselineWithUntracked(path), this.settings.contextLines, this.settings, background.compute);
     this.register(() => this.store.dispose());
-    this.registerView(DIFF_VIEW, (leaf) => new DiffPanel(leaf, {
-      store: this.store,
-      settings: () => this.settings,
-      currentPath: () => this.selectedPath,
-      refresh: (path) => this.refresh(path, true),
-      navigate: (path, line, focus, center) => { void this.navigate(path, line, focus, center); },
-      revert: (snapshot, change) => this.confirmRevert(snapshot, change),
-    }));
     this.registerEditorExtension(editorDiffExtension({
       store: this.store,
       getPath: (view) => view.state.field(editorInfoField, false)?.file?.path,
@@ -124,6 +136,7 @@ export default class BetterMdDiff extends Plugin {
     }));
     // fork: single hook-in point for the changes list.
     this.changesController = installChanges(this, {
+      calculate: background.compute,
       openDiff: (path, focus) => this.openDiff(path, undefined, false, focus),
       vaultRoot: adapter.getBasePath(),
       settings: () => this.settings,
@@ -223,6 +236,8 @@ export default class BetterMdDiff extends Plugin {
       if (!this.stopped && this.contentReads.get(path) === request) await this.store.refresh(path, content, force, readBaseline);
     } catch (error) {
       if (!this.stopped && this.contentReads.get(path) === request) this.store.reportError(path, error instanceof Error ? error.message : 'Failed to read the document.');
+    } finally {
+      if (this.contentReads.get(path) === request) this.contentReads.delete(path);
     }
   }
 
@@ -285,7 +300,8 @@ export default class BetterMdDiff extends Plugin {
       leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf('tab');
       await leaf.setViewState({ type: DIFF_VIEW, active: focus });
     }
-    await this.app.workspace.revealLeaf(leaf);
+    if (focus || leaf.isDeferred || !leaf.view.containerEl.isShown()) await this.app.workspace.revealLeaf(leaf);
+    if (this.stopped) return;
     if (leaf.view instanceof DiffPanel) {
       leaf.view.setFile(path);
       await this.refresh(path, true);
@@ -302,16 +318,19 @@ export default class BetterMdDiff extends Plugin {
   private async navigate(path: string, line: number, focus = true, center = false): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) { new Notice('The document was moved or deleted.'); return; }
-    const matches = this.app.workspace.getLeavesOfType('markdown').filter((candidate) => candidate.view instanceof MarkdownView && candidate.view.file?.path === path);
+    const matches = this.app.workspace.getLeavesOfType('markdown').filter((candidate) => matchesMarkdown(candidate, path));
     const recent = this.app.workspace.getMostRecentLeaf();
     const leaf = matches.find((candidate) => candidate === recent && candidate.view.containerEl.isShown())
       ?? matches.find((candidate) => candidate.view.containerEl.isShown())
       ?? matches[0] ?? this.app.workspace.getLeaf('tab');
+    if (leaf.isDeferred) await leaf.loadIfDeferred();
+    if (this.stopped) return;
     if (!focus && leaf.view instanceof MarkdownView && leaf.view.file?.path === path && leaf.view.containerEl.isShown()) {
       revealSourceLine(leaf, leaf.view, line, center);
       return;
     }
-    await leaf.openFile(file, { active: true, eState: { line } });
+    await leaf.openFile(file, { active: focus, eState: { line } });
+    if (this.stopped) return;
     leaf.setEphemeralState({ line });
     await this.app.workspace.revealLeaf(leaf);
     if (center && !this.stopped && leaf.view instanceof MarkdownView && leaf.view.file?.path === path) revealSourceLine(leaf, leaf.view, line, true);
@@ -358,7 +377,14 @@ export default class BetterMdDiff extends Plugin {
 
   private restartPolling(): void {
     window.clearInterval(this.gitPollTimer);
-    if (!this.stopped) this.gitPollTimer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void this.refreshOpenFiles(false); }, this.settings.gitPollSeconds * 1000);
+    if (!this.stopped) this.gitPollTimer = window.setInterval(() => {
+      if (this.stopped || activeDocument.visibilityState === 'hidden') return;
+      if (this.settings.showMarkers || this.app.workspace.getLeavesOfType(DIFF_VIEW).length) {
+        void this.refreshOpenFiles(false);
+      } else if (this.selectedPath && this.status?.isConnected && !this.refreshing && !this.contentReads.has(this.selectedPath)) {
+        void this.refresh(this.selectedPath, true);
+      }
+    }, this.settings.gitPollSeconds * 1000);
   }
 
   async applySettings(): Promise<void> {
@@ -368,7 +394,8 @@ export default class BetterMdDiff extends Plugin {
     if (this.stopped) return;
     this.changesController?.requestRefresh();
     this.restartPolling();
-    this.store.updatePresentation(this.settings.contextLines, this.settings);
+    await this.store.updatePresentation(this.settings.contextLines, this.settings);
+    if (this.stopped) return;
     if (this.appliedReadSettings.gitPath !== this.settings.gitPath || this.appliedReadSettings.maxFileMiB !== this.settings.maxFileMiB || this.appliedReadSettings.maxLines !== this.settings.maxLines) {
       this.appliedReadSettings = { ...this.settings };
       this.revertModal?.close();

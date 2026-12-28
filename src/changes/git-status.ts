@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { TFile } from 'obsidian';
 import { DEFAULT_SETTINGS, type DocumentLimits } from '../options';
 import { parseNumstat, parsePorcelainV2, summarize, toChangedFiles, type UntrackedCount } from './model';
 import type { ChangeSet, ChangesErrorKind, ChangesSettings } from './types';
+
+import { gitEnvironment } from '../git-environment';
 
 const exec = promisify(execFile);
 
@@ -31,6 +33,7 @@ export class GitStatusError extends Error {
   }
 }
 
+const NON_REGULAR = 'Symlinks, submodules and type changes are not supported here. Use Git in a terminal for this file.';
 const NOT_LOCAL = "This file's committed content isn't available locally. Use Git in a terminal for this file.";
 const TOO_LARGE_TO_READ = "This file's committed content is too large to read here. Use Git in a terminal for this file.";
 
@@ -43,9 +46,21 @@ const LFS_LOCAL_ONLY = [
   '-c', 'lfs.file:///dev/null.standalonetransferagent=lfs-standalone-file',
 ];
 
-/** Git returns the stored pointer when Git LFS is not installed or skips the file. */
-function isLfsPointer(content: Buffer): boolean {
-  return content.length < 1024 && content.toString('latin1').startsWith('version https://git-lfs.github.com/spec/');
+/** A note quoting the spec header alone is ordinary text. */
+function lfsPointerSize(content: Buffer): number | undefined {
+  if (content.length > 1024) return undefined;
+  const match = /^version https:\/\/git-lfs\.github\.com\/spec\/v\d+\r?\n(?:ext-[^\r\n]+\r?\n)*oid sha256:[0-9a-f]{64}\r?\nsize (\d+)(?:\r?\n)?$/.exec(content.toString('latin1'));
+  return match ? Number(match[1]) : undefined;
+}
+
+const BINARY_EXTENSIONS = new Set([
+  'pdf', 'png', 'jpg', 'jpeg', 'gif', 'avif', 'heic', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'psd',
+  'mp3', 'wav', 'm4a', 'ogg', 'flac', 'webm', 'mp4', 'mov', 'mkv', 'avi', 'zip', 'gz', '7z', 'rar',
+  'docx', 'xlsx', 'pptx', 'woff', 'woff2', 'ttf', 'otf', 'sqlite', 'db', 'epub',
+]);
+
+export function isBinaryExtension(path: string): boolean {
+  return BINARY_EXTENSIONS.has(extname(path).slice(1).toLowerCase());
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -73,6 +88,7 @@ function samePath(left: string, right: string): boolean {
  */
 export class GitStatusReader {
   private controller = new AbortController();
+  private counts = new Map<string, { mtime: number; size: number; value: UntrackedCount }>();
 
   constructor(
     private readonly vaultRoot: string,
@@ -83,20 +99,22 @@ export class GitStatusReader {
 
   dispose(): void {
     this.controller.abort();
+    this.counts.clear();
   }
 
-  private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number): Promise<string | Buffer> {
+  private async execRaw(args: string[], encoding: 'utf8' | 'buffer', maxBuffer: number, signal?: AbortSignal): Promise<string | Buffer> {
     this.assertActive();
     try {
-      const result = await exec(this.gitPath(), args, {
+      const executable = this.gitPath();
+      const result = await exec(executable, args, {
         cwd: this.vaultRoot,
         encoding,
         windowsHide: true,
         shell: false,
-        signal: this.controller.signal,
+        signal: signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal,
         timeout: 8_000,
         maxBuffer,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' },
+        env: gitEnvironment(executable),
       }) as unknown as { stdout: string | Buffer };
       return result.stdout;
     } catch (error) {
@@ -128,8 +146,8 @@ export class GitStatusReader {
     return typeof output === 'string' ? output : output.toString('utf8');
   }
 
-  private async runBuffer(args: string[], maxBuffer = 32 * 1024 * 1024): Promise<Buffer> {
-    const output = await this.execRaw(args, 'buffer', maxBuffer);
+  private async runBuffer(args: string[], signal?: AbortSignal): Promise<Buffer> {
+    const output = await this.execRaw(args, 'buffer', 32 * 1024 * 1024, signal);
     return Buffer.isBuffer(output) ? output : Buffer.from(output);
   }
 
@@ -167,63 +185,120 @@ export class GitStatusReader {
   async readChangeSet(settings: ChangesSettings, isExcluded: (path: string) => boolean): Promise<ChangeSet> {
     this.assertActive();
     await this.verifyRoot();
-    const head = await this.head();
-    const status = parsePorcelainV2(await this.runText(['status', '--porcelain=v2', '-z', '--untracked-files=all']));
-    const numstat = parseNumstat(await this.runText(['diff', head ?? EMPTY_TREE, '--numstat', '-z', '--no-renames']));
+    const output = await this.runText(['status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind',
+      settings.showUntracked ? '--untracked-files=all' : '--untracked-files=no']);
+    const oid = /^# branch\.oid ([0-9a-f]+|\(initial\))\0/.exec(output)?.[1];
+    const head = oid === '(initial)' ? null : oid ?? await this.head();
+    const status = parsePorcelainV2(output);
+    const numstat = parseNumstat(await this.runText(['diff', head ?? EMPTY_TREE, '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv']));
     const untracked = new Map<string, UntrackedCount>();
-    if (settings.showUntracked) {
-      for (const entry of status) {
-        if (entry.kind !== 'untracked' || isExcluded(entry.path)) continue;
+    const paths = status.filter((entry) => settings.showUntracked && entry.kind === 'untracked' && !isExcluded(entry.path));
+    let next = 0;
+    const countNext = async (): Promise<void> => {
+      while (next < paths.length) {
         this.assertActive();
-        untracked.set(entry.path, await this.countUntracked(entry.path));
+        const { path } = paths[next++]!;
+        untracked.set(path, await this.countUntracked(path));
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, paths.length) }, countNext));
+    this.assertActive();
+    for (const path of this.counts.keys()) if (!untracked.has(path)) this.counts.delete(path);
     const files = toChangedFiles(status, numstat, untracked, isExcluded, settings.showUntracked);
     const { added, deleted } = summarize(files);
     return { files, added, deleted, head, updatedAt: Date.now() };
   }
 
   private async countUntracked(path: string): Promise<UntrackedCount> {
+    if (isBinaryExtension(path)) return { added: 0, binary: true };
     const file = this.vault.getFileByPath(path);
     if (!file) return { added: 0, binary: false }; // Outside Obsidian's index, e.g. a hidden folder.
-    const limits = this.limits();
-    if (file.stat.size > limits.maxFileMiB * 1024 * 1024) return { added: 0, binary: false };
+    const { size, mtime } = file.stat;
+    if (size > this.limits().maxFileMiB * 1024 * 1024) return { added: 0, binary: false };
+    const cached = this.counts.get(path);
+    if (cached && cached.size === size && cached.mtime === mtime) return cached.value;
     try {
-      const extension = file.extension.toLowerCase();
-      if (TEXT_EXTENSIONS.has(extension)) {
+      let value: UntrackedCount;
+      if (isTextExtension(path)) {
         const text = await this.vault.cachedRead(file);
-        if (text.includes('\0')) return { added: 0, binary: true };
-        return { added: countLines(text), binary: false };
+        value = text.includes('\0') ? { added: 0, binary: true } : { added: countLines(text), binary: false };
+      } else {
+        const bytes = new Uint8Array(await this.vault.readBinary(file));
+        value = bytes.subarray(0, 8192).includes(0) ? { added: 0, binary: true }
+          : { added: countLines(new TextDecoder().decode(bytes)), binary: false };
       }
-      const bytes = new Uint8Array(await this.vault.readBinary(file));
-      if (bytes.subarray(0, 8192).includes(0)) return { added: 0, binary: true };
-      return { added: countLines(new TextDecoder().decode(bytes)), binary: false };
+      if (!this.controller.signal.aborted && Number.isFinite(mtime) && file.stat.mtime === mtime && file.stat.size === size) {
+        this.counts.set(path, { mtime, size, value });
+      }
+      return value;
     } catch {
       // One unreadable file must not hide the rest of the list.
       return { added: 0, binary: false };
     }
   }
 
-  /** HEAD content of one path as Git would check it out; null when the path is new or HEAD is unborn. */
-  async readHeadBlob(path: string): Promise<Buffer | null> {
+  /** Check the current path too. A normal HEAD file can have been replaced by a link. */
+  private async verifyWorktreePath(path: string): Promise<void> {
+    const parts = path.split('/');
+    if (path.includes('\\') || /^[a-z]:/i.test(path) || parts.some((part) => !part || part === '.' || part === '..')) {
+      throw new GitStatusError('other', NON_REGULAR);
+    }
+    let current = this.vaultRoot;
+    for (const [index, part] of parts.entries()) {
+      current = join(current, part);
+      try {
+        const info = await lstat(current);
+        if (info.isSymbolicLink() || (index === parts.length - 1 ? !info.isFile() : !info.isDirectory())) {
+          throw new GitStatusError('other', NON_REGULAR);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; // Deleted file or missing parent
+        throw error;
+      }
+    }
+  }
+
+  private async headObject(path: string): Promise<string | null> {
+    await this.verifyWorktreePath(path);
     const head = await this.head();
     if (!head) return null;
-    // ls-tree prints nothing for a missing path, so no translated message has to be recognized.
-    const entry = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(await this.runText(['ls-tree', '--full-tree', '-z', head, '--', path]));
-    if (!entry) return null;
-    const [, mode = '', oid = ''] = entry;
-    // Git filters regular files only, never symlink targets.
-    if (!mode.startsWith('100')) return this.runBuffer(['cat-file', 'blob', oid]);
+    const output = await this.runText(['ls-tree', '--full-tree', '-z', head, '--', path]);
+    if (!output) return null;
+    const entry = /^100(?:644|755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(output);
+    if (!entry || entry[2] !== path) throw new GitStatusError('other', NON_REGULAR);
+    return entry[1]!;
+  }
+
+  /** Stored bytes for regular blobs and the declared payload size for LFS pointers. */
+  async readHeadSize(path: string): Promise<number | null> {
+    const oid = await this.headObject(path);
+    if (!oid) return null;
+    const size = Number((await this.runText(['cat-file', '-s', oid], 128)).trim());
+    if (!Number.isSafeInteger(size) || size < 0) throw new GitStatusError('other', 'Invalid Git object size.');
+    if (size > 1024) return size;
+    const pointer = await this.runBuffer(['cat-file', 'blob', oid]);
+    return lfsPointerSize(pointer) ?? size;
+  }
+
+  /** HEAD content of one path as Git would check it out. Missing and unborn paths return null. */
+  async readHeadBlob(path: string, signal?: AbortSignal): Promise<Buffer | null> {
+    signal?.throwIfAborted();
+    const oid = await this.headObject(path);
+    signal?.throwIfAborted();
+    if (!oid) return null;
     let content: Buffer;
     try {
-      content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid]);
+      content = await this.runBuffer([...LFS_LOCAL_ONLY, 'cat-file', '--filters', `--path=${path}`, oid], signal);
     } catch (error) {
       if (!(error instanceof GitStatusError)) throw error;
       if (error.kind === 'too-large') throw new GitStatusError('too-large', TOO_LARGE_TO_READ);
-      if (error.exitCode !== undefined) throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
+      if (error.exitCode !== undefined && /\bgit[- ]lfs\b|\blfs[- ]smudge\b|error downloading object/i.test(error.stderr ?? '')) {
+        throw new GitStatusError('other', NOT_LOCAL, error.exitCode, error.stderr);
+      }
       throw error;
     }
-    if (isLfsPointer(content)) throw new GitStatusError('other', NOT_LOCAL);
+    await this.verifyWorktreePath(path);
+    if (lfsPointerSize(content) !== undefined) throw new GitStatusError('other', NOT_LOCAL);
     return content;
   }
 }

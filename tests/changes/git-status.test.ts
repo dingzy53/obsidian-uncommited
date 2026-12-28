@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TFile } from 'obsidian';
 import { GitStatusError, GitStatusReader, type ChangesVault } from '../../src/changes/git-status';
 import { compileExcludes } from '../../src/changes/exclude';
@@ -30,7 +30,7 @@ function vaultAt(base: string): ChangesVault {
       try {
         const info = statSync(join(base, path));
         if (!info.isFile()) return null;
-        return { path, extension: extname(path).slice(1), stat: { size: info.size } } as unknown as TFile;
+        return { path, extension: extname(path).slice(1), stat: { size: info.size, mtime: info.mtimeMs } } as unknown as TFile;
       } catch {
         return null;
       }
@@ -105,10 +105,27 @@ describe('change set reads', () => {
           ['dir/sub/untracked.md', 'U', 3, 0, false, undefined],
           ['image.bin', 'M', 0, 0, true, undefined],
           ['modified.md', 'M', 1, 1, false, undefined],
-          ['renamed.md', 'R', 1, 0, false, 'rename-me.md'],
+          ['renamed.md', 'R', 0, 0, false, 'rename-me.md'],
         ]);
-      expect(set.added).toBe(7);
+      expect(set.added).toBe(6);
       expect(set.deleted).toBe(3);
+    } finally { status.dispose(); }
+  });
+
+  it('omits staged additions deleted again and shows the original deleted rename path', async () => {
+    await note('before.md', 'one\ntwo\n');
+    await commit();
+    await git('mv', 'before.md', 'after.md');
+    await note('added.md', 'new');
+    await git('add', 'added.md');
+    await rm(join(root, 'added.md'));
+    await rm(join(root, 'after.md'));
+    const status = reader();
+    try {
+      const set = await status.readChangeSet(settings, everything);
+      expect(set.files).toHaveLength(1);
+      expect(set.files[0]).toMatchObject({ path: 'before.md', status: 'D', staged: true, deleted: 2 });
+      expect(await git('ls-files')).toContain('added.md');
     } finally { status.dispose(); }
   });
 
@@ -132,6 +149,28 @@ describe('change set reads', () => {
           ['text-with-newline.md', 'U', 2, false],
           ['text.md', 'U', 2, false],
         ]);
+    } finally { status.dispose(); }
+  });
+
+  it('skips large attachments and reuses untracked counts only while the file is unchanged and listed', async () => {
+    await note('video.MP4', Buffer.alloc(3 * 1024 * 1024));
+    await note('new.md', 'one\n');
+    const vault = vaultAt(root);
+    const text = vi.spyOn(vault, 'cachedRead');
+    const binary = vi.spyOn(vault, 'readBinary');
+    const status = new GitStatusReader(root, () => 'git', vault);
+    try {
+      const first = await status.readChangeSet(settings, everything);
+      expect(first.files.find((file) => file.path === 'video.MP4')).toMatchObject({ binary: true, added: 0 });
+      expect((await status.readChangeSet(settings, everything)).added).toBe(1);
+      expect(text).toHaveBeenCalledTimes(1);
+      await note('new.md', 'one\ntwo\n');
+      expect((await status.readChangeSet(settings, everything)).added).toBe(2);
+      expect(text).toHaveBeenCalledTimes(2);
+      await status.readChangeSet(settings, () => true);
+      await status.readChangeSet(settings, everything);
+      expect(text).toHaveBeenCalledTimes(3);
+      expect(binary).not.toHaveBeenCalled();
     } finally { status.dispose(); }
   });
 
@@ -202,6 +241,16 @@ describe('change set reads', () => {
     } finally { status.dispose(); }
   });
 
+  it('reads the size of a binary file larger than the checkout limit', async () => {
+    await note('movie.mp4', Buffer.alloc(33 * 1024 * 1024));
+    await commit();
+    const status = reader();
+    try {
+      expect(await status.readHeadSize('movie.mp4')).toBe(33 * 1024 * 1024);
+      expect(await status.readHeadSize('missing.mp4')).toBeNull();
+    } finally { status.dispose(); }
+  });
+
   it('returns no HEAD blob when the repository has no commits yet', async () => {
     await note('staged.md', 'new\n');
     await git('add', 'staged.md');
@@ -240,7 +289,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
   const mode = process.argv[2];
   if (mode === 'clean') process.stdout.write(input.toString().startsWith('fake:') ? input : 'fake:' + input.toString('base64'));
   else if (mode === 'smudge') process.stdout.write(Buffer.from(input.toString().slice(5), 'base64'));
-  else if (mode === 'config') process.stdout.write(execFileSync('git', ['config', '--get-regexp', '^lfs[.]']));
+  else if (mode === 'config') process.stdout.write(execFileSync('git', ['config', '--get-regexp', '^lfs[.]'], { stdio: ['ignore', 'pipe', 'pipe'] }));
   else if (mode === 'large') process.stdout.write(Buffer.alloc(33 * 1024 * 1024));
   else process.exit(1);
 });
@@ -298,14 +347,43 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     } finally { status.dispose(); }
   });
 
-  it('does not filter the target of a symlink', async () => {
+  it('refuses to expose a symlink target as file content', async () => {
     await note('target', 'elsewhere.md');
     const target = (await git('hash-object', '-w', '--no-filters', 'target')).trim();
     await git('update-index', '--add', '--cacheinfo', `120000,${target},link.fake`);
     await git('commit', '-qm', 'link');
     const status = reader();
     try {
-      expect((await status.readHeadBlob('link.fake'))?.toString('utf8')).toBe('elsewhere.md');
+      await expect(status.readHeadBlob('link.fake')).rejects.toThrow('Symlinks');
+      const set = await status.readChangeSet(settings, everything);
+      expect(set.files.find((file) => file.path === 'link.fake')?.unsupported).toBe(true);
+    } finally { status.dispose(); }
+  });
+
+  it('refuses a committed submodule before attempting to read blob bytes', async () => {
+    await note('file.md', 'base');
+    await commit();
+    const oid = (await git('rev-parse', 'HEAD')).trim();
+    await git('update-index', '--add', '--cacheinfo', `160000,${oid},module`);
+    await git('commit', '-qm', 'module');
+    const status = reader();
+    try {
+      await expect(status.readHeadBlob('module')).rejects.toThrow('submodules');
+    } finally { status.dispose(); }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses worktree links in place of files or their parents', async () => {
+    await note('regular.md', 'regular');
+    await note('folder/a.md', 'nested');
+    await commit();
+    await rm(join(root, 'regular.md'));
+    await symlink('folder/a.md', join(root, 'regular.md'));
+    const status = reader();
+    try {
+      await expect(status.readHeadBlob('regular.md')).rejects.toThrow('Symlinks');
+      await symlink('folder', join(root, 'linked'));
+      await expect(status.readHeadBlob('linked/a.md')).rejects.toThrow('Symlinks');
+      expect(await readFile(join(root, 'folder/a.md'), 'utf8')).toBe('nested');
     } finally { status.dispose(); }
   });
 
@@ -314,7 +392,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     await commit();
     const status = reader();
     try {
-      await expect(status.readHeadBlob('folder')).rejects.toBeInstanceOf(GitStatusError);
+      await expect(status.readHeadBlob('folder')).rejects.toThrow('type changes');
     } finally { status.dispose(); }
   });
 
@@ -324,9 +402,19 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     const status = reader();
     try {
       await useFilter('fail');
-      await expect(status.readHeadBlob('image.fake')).rejects.toThrow("This file's committed content isn't available locally. Use Git in a terminal for this file.");
+      await expect(status.readHeadBlob('image.fake')).rejects.toThrow(/filter .*failed/i);
       await useFilter('large');
       await expect(status.readHeadBlob('image.fake')).rejects.toThrow("This file's committed content is too large to read here. Use Git in a terminal for this file.");
+    } finally { status.dispose(); }
+  });
+
+  it('keeps notes that mention the LFS format without a complete pointer', async () => {
+    const text = 'version https://git-lfs.github.com/spec/v1\nThe spec uses object identifiers.\n';
+    await note('guide.md', text);
+    await commit();
+    const status = reader();
+    try {
+      expect((await status.readHeadBlob('guide.md'))?.toString()).toBe(text);
     } finally { status.dispose(); }
   });
 
@@ -335,6 +423,7 @@ process.stdin.on('data', (chunk) => chunks.push(chunk)).on('end', () => {
     await commit();
     const status = reader();
     try {
+      expect(await status.readHeadSize('image.png')).toBe(5000);
       await expect(status.readHeadBlob('image.png')).rejects.toThrow("This file's committed content isn't available locally. Use Git in a terminal for this file.");
     } finally { status.dispose(); }
   });
